@@ -163,8 +163,11 @@ pub enum DeadLetterReason {
     /// receiver-side record is the only trace of the loss. An `ask` that
     /// timed out after admission (`ask_with_timeout`) already carries a
     /// caller-side [`Timeout`](Self::Timeout) record, so the same message is
-    /// recorded twice. Recording is best-effort: a send racing the final
-    /// shutdown drain can still slip through unrecorded.
+    /// recorded twice.
+    ///
+    /// A send racing the actor's shutdown can be accepted after the final
+    /// drain. The sending call then discards and records the message itself, so
+    /// this record can appear after the actor's `JoinHandle` has resolved.
     DiscardedAtShutdown,
 
     /// A `blocking_*` call could not start the dedicated thread or temporary
@@ -293,4 +296,13 @@ pub fn dead_letter_count() -> u64 {
 #[cfg(any(test, feature = "test-utils"))]
 pub fn reset_dead_letter_count() -> u64 {
     DEAD_LETTER_COUNT.swap(0, Ordering::Relaxed)
+}
+
+/// Serializes the unit tests that record dead letters, so that each can check
+/// how far it moved the process-global counter.
+#[cfg(test)]
+pub(crate) fn lock_counter_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

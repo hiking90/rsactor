@@ -136,6 +136,40 @@ jobs:
             echo "No examples directory found"
           fi
 
+  # Races every send path against actor shutdown, looking for leaked messages
+  # and callers that never return. The test suite above runs the same tests for
+  # one second each; finding a rare interleaving takes longer and is likelier in
+  # an optimized build. macOS runners are arm64, whose memory ordering is weaker
+  # than x86-64's.
+  shutdown-race:
+    name: Shutdown Race
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-shutdown-race-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Race send paths against shutdown
+        run: cargo test --release --test shutdown_race_tests -- --nocapture
+        env:
+          RSACTOR_SHUTDOWN_RACE_SECS: 20
+
   # Android cross-compilation test
   android:
     name: Android Cross-compilation
@@ -307,7 +341,7 @@ jobs:
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [quality, security, test, android, docs, coverage]
+    needs: [quality, security, test, shutdown-race, android, docs, coverage]
     if: always()
     steps:
       - name: Check all jobs
@@ -322,6 +356,10 @@ jobs:
           fi
           if [[ "${{ needs.test.result }}" != "success" ]]; then
             echo "Tests failed"
+            exit 1
+          fi
+          if [[ "${{ needs.shutdown-race.result }}" != "success" ]]; then
+            echo "Shutdown race tests failed"
             exit 1
           fi
           if [[ "${{ needs.android.result }}" != "success" ]]; then

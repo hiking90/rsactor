@@ -337,6 +337,8 @@ pub use actor_result::{ActorFailure, ActorResult, FailurePhase};
 mod actor;
 pub use actor::{Actor, Message};
 
+mod mailbox;
+
 mod handler;
 pub use handler::{AskHandler, TellHandler, WeakAskHandler, WeakTellHandler};
 
@@ -628,11 +630,6 @@ pub(crate) enum ControlSignal {
     /// A signal for the actor to terminate immediately without processing remaining mailbox messages.
     Terminate,
 }
-
-/// Type alias for the sender side of an actor's mailbox channel.
-///
-/// This is used by `ActorRef` to send messages to the actor's mailbox.
-pub(crate) type MailboxSender = mpsc::Sender<MailboxMessage>;
 
 /// Global configuration for the default mailbox capacity.
 ///
@@ -976,32 +973,20 @@ pub fn spawn_with_options<T: Actor>(
         std::any::type_name::<T>(),
     );
 
-    let (mailbox_tx, mailbox_rx) = mpsc::channel(mailbox_capacity);
+    let (mailbox, receivers) = mailbox::channels(
+        mailbox_capacity,
+        opts.priority_enabled.then_some(PRIORITY_CHANNEL_CAPACITY),
+        opts.idle_enabled.then_some(opts.idle_capacity),
+    );
     let (terminate_tx, terminate_rx) = mpsc::channel::<ControlSignal>(1);
-
-    let (priority_tx, priority_rx) = if opts.priority_enabled {
-        let (tx, rx) = mpsc::channel(PRIORITY_CHANNEL_CAPACITY);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-
-    let (idle_subscribe_tx, idle_subscribe_rx) = if opts.idle_enabled {
-        let (tx, rx) = mpsc::channel(opts.idle_capacity);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
 
     #[cfg(feature = "metrics")]
     let metrics = std::sync::Arc::new(metrics::MetricsCollector::new());
 
     let actor_ref = ActorRef::new(
         actor_id,
-        mailbox_tx,
-        priority_tx,
+        mailbox,
         terminate_tx,
-        idle_subscribe_tx,
         #[cfg(feature = "metrics")]
         metrics,
     );
@@ -1017,10 +1002,9 @@ pub fn spawn_with_options<T: Actor>(
     // this captured argument.
     let chans = crate::actor::LifecycleChannels::new(
         actor_id,
-        mailbox_rx,
-        priority_rx,
+        receivers,
         terminate_rx,
-        idle_subscribe_rx,
+        Arc::downgrade(&actor_ref.inner),
     );
     let join_handle = tokio::spawn(crate::actor::run_actor_lifecycle(
         args,

@@ -275,6 +275,17 @@ documentation and tests, so read each entry. Upgrade steps are in
 
 ### Fixed
 
+- **A send racing the actor's shutdown could leak its message, and an `ask`
+  could wait forever.** A sender thread preempted between acquiring its mailbox
+  slot and storing the message could store it after the actor had drained the
+  mailbox and stopped. Nothing was left to discard that message, so it was
+  leaked together with the actor's channels, and `ask` or
+  `blocking_ask(msg, None)` never returned; the `ask` variants with a timeout
+  waited for the whole timeout. This needs a sender on another thread than the
+  actor. It affected every send method, `stop` and `subscribe_idle`. The sending
+  call now discards such a message itself: a `tell` returns `Ok` and records a
+  `DiscardedAtShutdown` dead letter, like any message accepted but not
+  processed, and an `ask` returns `Error::Receive` and records `ReplyDropped`.
 - **`#[derive(Actor)]` tripped `clippy::unused_async_trait_impl`** (pedantic,
   added in Rust 1.98) in every crate that derives with pedantic lints on. The
   generated `on_start` was an `async fn` with nothing to await, and the warning
