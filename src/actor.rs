@@ -12,6 +12,29 @@ use tracing::{debug, error, Instrument};
 /// handler. Subscriptions are added via [`ActorRef::subscribe_idle`].
 pub(crate) type IdleEventStream<T> = BoxStream<'static, <T as Actor>::IdleEvent>;
 
+/// Recovers the typed stream from its form in the idle-subscribe channel
+/// (see [`ErasedIdleStream`](crate::ErasedIdleStream)).
+///
+/// # Panics
+///
+/// Panics if the box does not hold an `IdleEventStream<T>`. The only writer
+/// of an actor's idle-subscribe channel is `ActorRef::<T>::subscribe_idle`
+/// for that actor's own `T`, and it boxes exactly this type, so the box read
+/// back by actor `T` (or returned to the caller on a failed send) always does.
+pub(crate) fn unerase_idle_stream<T: Actor>(stream: crate::ErasedIdleStream) -> IdleEventStream<T> {
+    match stream.downcast::<IdleEventStream<T>>() {
+        Ok(stream) => *stream,
+        Err(_) => idle_stream_type_mismatch(),
+    }
+}
+
+/// Out of line and non-generic so the panic code is not repeated per actor type.
+#[cold]
+#[inline(never)]
+fn idle_stream_type_mismatch() -> ! {
+    panic!("rsactor internal error: an idle-subscribe channel carried a stream of another actor's event type");
+}
+
 /// Upper bound on how long the graceful-stop priority drain waits for one more
 /// message before concluding the channel is quiet.
 ///
@@ -58,15 +81,15 @@ const PRIORITY_DRAIN_QUIET_PERIOD: std::time::Duration = std::time::Duration::fr
 /// comments for the recv-after-close lost-wakeup hazard). A send racing past
 /// the drain on an already-granted permit is missed — recording is
 /// best-effort, as documented on `DiscardedAtShutdown`.
-fn discard_queued_messages<T: Actor>(
+fn discard_queued_messages(
     actor_id: crate::Identity,
-    receiver: &mut mpsc::Receiver<MailboxMessage<T>>,
-    priority_receiver: Option<&mut mpsc::Receiver<MailboxMessage<T>>>,
-    idle_subscribe_receiver: Option<&mut mpsc::Receiver<IdleEventStream<T>>>,
+    receiver: &mut mpsc::Receiver<MailboxMessage>,
+    priority_receiver: Option<&mut mpsc::Receiver<MailboxMessage>>,
+    idle_subscribe_receiver: Option<&mut mpsc::Receiver<crate::ErasedIdleStream>>,
 ) {
-    fn drain_one<T: Actor>(
+    fn drain_one(
         actor_id: crate::Identity,
-        rx: &mut mpsc::Receiver<MailboxMessage<T>>,
+        rx: &mut mpsc::Receiver<MailboxMessage>,
         tell_op: crate::Operation,
         ask_op: crate::Operation,
     ) {
@@ -139,21 +162,21 @@ fn discard_queued_messages<T: Actor>(
 /// On the unwind path it also emits the only runtime record that names the
 /// actor whose task is ending by a panic: the standard panic hook prints the
 /// thread and location, not the actor, and does not go through `tracing`.
-pub(crate) struct LifecycleChannels<T: Actor> {
+pub(crate) struct LifecycleChannels {
     actor_id: crate::Identity,
-    receiver: mpsc::Receiver<MailboxMessage<T>>,
-    priority_receiver: Option<mpsc::Receiver<MailboxMessage<T>>>,
+    receiver: mpsc::Receiver<MailboxMessage>,
+    priority_receiver: Option<mpsc::Receiver<MailboxMessage>>,
     terminate_receiver: mpsc::Receiver<ControlSignal>,
-    idle_subscribe_receiver: Option<mpsc::Receiver<IdleEventStream<T>>>,
+    idle_subscribe_receiver: Option<mpsc::Receiver<crate::ErasedIdleStream>>,
 }
 
-impl<T: Actor> LifecycleChannels<T> {
+impl LifecycleChannels {
     pub(crate) fn new(
         actor_id: crate::Identity,
-        receiver: mpsc::Receiver<MailboxMessage<T>>,
-        priority_receiver: Option<mpsc::Receiver<MailboxMessage<T>>>,
+        receiver: mpsc::Receiver<MailboxMessage>,
+        priority_receiver: Option<mpsc::Receiver<MailboxMessage>>,
         terminate_receiver: mpsc::Receiver<ControlSignal>,
-        idle_subscribe_receiver: Option<mpsc::Receiver<IdleEventStream<T>>>,
+        idle_subscribe_receiver: Option<mpsc::Receiver<crate::ErasedIdleStream>>,
     ) -> Self {
         #[cfg(test)]
         GUARDS_BUILT.with(|n| n.set(n.get() + 1));
@@ -174,7 +197,7 @@ thread_local! {
     static GUARDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl<T: Actor> Drop for LifecycleChannels<T> {
+impl Drop for LifecycleChannels {
     fn drop(&mut self) {
         // Closing the terminate channel signals shutdown completion to
         // observers; the drain then records dead letters for everything that
@@ -836,7 +859,7 @@ pub trait Message<T: Send + 'static>: Actor {
 pub(crate) async fn run_actor_lifecycle<T: Actor>(
     args: T::Args,
     actor_ref: ActorRef<T>,
-    mut chans: LifecycleChannels<T>,
+    mut chans: LifecycleChannels,
 ) -> ActorResult<T> {
     // The subscribe channel is `None` when the actor was spawned without
     // `SpawnOptions::with_idle()` — its select arm then resolves to `pending()`
@@ -876,7 +899,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
     // Anchor the metrics uptime baseline to on_start completion (the actor_ref
     // strong reference is still held here; it is dropped just below).
     #[cfg(feature = "metrics")]
-    actor_ref.metrics.mark_started();
+    actor_ref.inner.metrics.mark_started();
 
     debug!("Actor {actor_id} runtime starting - entering main processing loop.");
 
@@ -885,7 +908,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
     // actor_ref is dropped next, and both the message branches
     // (`process_envelope!`) and the idle branch record through this handle.
     #[cfg(feature = "metrics")]
-    let metrics = actor_ref.metrics.clone();
+    let metrics = actor_ref.inner.metrics.clone();
     drop(actor_ref); // Drop the strong reference to allow graceful shutdown detection
 
     let mut killed = false;
@@ -907,7 +930,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
     // `on_start` calls `subscribe_idle` N times.
     if let Some(rx) = chans.idle_subscribe_receiver.as_mut() {
         while let Ok(stream) = rx.try_recv() {
-            idle_streams.push(stream);
+            idle_streams.push(unerase_idle_stream::<T>(stream));
         }
     }
 
@@ -970,7 +993,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
             maybe_priority = async {
                 match chans.priority_receiver.as_mut() {
                     Some(rx) => rx.recv().await,
-                    None => std::future::pending::<Option<MailboxMessage<T>>>().await,
+                    None => std::future::pending::<Option<MailboxMessage>>().await,
                 }
             } => {
                 match maybe_priority {
@@ -1024,12 +1047,12 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
             maybe_subscription = async {
                 match chans.idle_subscribe_receiver.as_mut() {
                     Some(rx) => rx.recv().await,
-                    None => std::future::pending::<Option<IdleEventStream<T>>>().await,
+                    None => std::future::pending::<Option<crate::ErasedIdleStream>>().await,
                 }
             } => {
                 match maybe_subscription {
                     Some(stream) => {
-                        idle_streams.push(stream);
+                        idle_streams.push(unerase_idle_stream::<T>(stream));
                     }
                     None => {
                         chans.idle_subscribe_receiver = None;

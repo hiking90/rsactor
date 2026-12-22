@@ -68,10 +68,69 @@ documentation and tests, so read each entry. Upgrade steps are in
 - **`#[message_handlers]` rejects arguments.** `#[message_handlers(no_log)]` and
   similar used to be accepted and silently ignored, so the option never took
   effect. Put handler options on each `#[handler(...)]`.
+- **`#[message_handlers]` rejects syntax that `syn` 3 does not parse, anywhere
+  in the impl block.** The macro parses the whole block, including methods
+  without `#[handler]`, method bodies and code that a `#[cfg]` disables; the
+  arguments of macro calls are not parsed. Some syntax that `syn` 2 accepted in
+  0.18.x now fails with an "expected …" error. Known forms:
+  - On nightly, a `static` closure (`#[coroutine] static || { … }`, feature
+    `coroutines`), and a const trait impl spelled `impl const Trait for Type`
+    (feature `const_trait_impl`) on nightlies that still accept that spelling.
+  - On any toolchain, a visibility on an impl nested in a method body
+    (`pub impl Type { … }`) that a `#[cfg]` disables, and on older stable
+    compilers such as 1.85 a disabled `static` closure. When enabled, neither
+    compiled on stable in 0.18.x.
 - **`#[handler]` rejects a by-value `mut self` receiver.** It used to compile
   for a `Copy` actor, where the generated call ran the handler on a copy of the
   actor, so every state change was lost. It now fails with "First parameter
   must be '&mut self'". Take `&mut self`.
+- **`#[handler]` rejects a `mut self: <type>` receiver whose type is not written
+  as `&mut …`.** 0.18.x looked only at the `mut` before `self`, so
+  `mut self: &Self`, `mut self: &&mut Self`, a type alias for `&mut Self`, a
+  parenthesized `(&mut Self)` and a `$t:ty` macro fragment compiled. They now
+  fail with "First parameter must be '&mut self'".
+- **`#[handler]` rejects method-level type and const parameters.** A handler
+  that declared one compiled in 0.18.x when the generated call could infer it,
+  for example from the third parameter in
+  `async fn handle<A: Actor>(&mut self, _: Ping, _: &ActorRef<A>)`, where `A` was
+  always the actor type itself. It now fails with "cannot have type or const
+  parameters". Lifetime parameters are not affected.
+- **`#[handler]` requires the third parameter's type path to end in
+  `ActorRef`.** 0.18.x accepted `ActorRef` as any segment, so an alias reached
+  through a module of that name (`&ActorRef::Ref<Self>`) or an associated type
+  of a trait of that name (`&<MyActor as ActorRef>::Ref`) compiled. Both now
+  fail with "Third parameter must be '&ActorRef<Self>' or
+  '&rsactor::ActorRef<Self>'".
+- **`#[handler]` rejects the `impl` keyword anywhere in the message or return
+  type.** A handler returning `impl Trait`, or a type containing it such as
+  `Option<impl Trait>`, compiled in 0.18.x on nightly with
+  `#![feature(impl_trait_in_assoc_type)]`. On any toolchain, so did a concrete
+  message or return type that is written with the keyword: a type macro given
+  it (`pick!(impl Reply)`) or an array length block containing an `impl` item.
+  They now fail with "cannot return `impl Trait`" or "cannot take `impl Trait`
+  as its message type".
+- **`#[message_handlers]` copies a handler's `where` predicates onto the
+  generated `impl Message<_>`** (see Fixed). 0.18.x left them on the method, so
+  a predicate that breaks the impl compiled. Known cases: a predicate that
+  requires the impl being generated (`where Self: Message<Ping>` on the `Ping`
+  handler, or two handlers that each require the other's message) now fails
+  with E0275; and `where Vec<T>: IntoIterator` on a handler that returns
+  `Option<<Vec<T> as IntoIterator>::Item>` now fails with E0277, because the
+  compiler no longer resolves `Item` to `T` in the impl. Lints on the copied
+  predicates are also reported on the impl, where lint attributes on the method
+  or the impl block do not apply; see Migrating.
+- **`#[message_handlers]` copies a handler's `#[cfg(...)]` onto the generated
+  `impl Message<_>`** (see Fixed). 0.18.x generated the impl unconditionally, so
+  with the cfg off it called any other method of the same name. A handler
+  written as two cfg variants with `#[handler]` on only one of them therefore
+  compiled in both configurations. The impl is now absent when the marked
+  variant is disabled, and sending the message fails with E0277 ("the trait
+  bound `MyActor: Message<_>` is not satisfied").
+- **`ActorRef::drop_priority_sender_for_test` is removed** (`test-utils`
+  feature). It dropped one channel sender of a single `ActorRef`. An `ActorRef`
+  no longer owns its senders individually — all references to an actor share
+  one set (see Changed) — so the state the hook produced no longer exists.
+  Delete tests that depended on it.
 
 ### Added
 
@@ -130,10 +189,46 @@ documentation and tests, so read each entry. Upgrade steps are in
 
 ### Changed
 
-- `rsactor-derive` now depends on `syn` 3 (was 2). Accepted and rejected
-  `#[handler]` receivers are unchanged: `&mut self` and `self: &mut Self` are
-  accepted; `&self`, by-value `self`/`mut self` and any other typed receiver
-  fail with "First parameter must be '&mut self'". Builds of rsactor already
+- **Release binaries are smaller: the mailbox and the actor references are no
+  longer generic over the actor type.** The channels were
+  `mpsc::Sender<MailboxMessage<T>>`, so tokio's channel code and the drop code
+  of every reference were compiled once per actor type, and the body of `tell`
+  and `ask` once per actor and message type. The channel code, the drop code of
+  references and mailbox envelopes, and the shared body of `tell` and `ask` are
+  now compiled once per binary; the boxed message (its handler call and its drop
+  code) and the `*_with_timeout`, priority and `blocking_*` methods are still
+  instantiated per actor and message type. `T` remains on `ActorRef<T>` and
+  `ActorWeak<T>` as a type-level marker, and the public API is unchanged apart
+  from the removal listed under BREAKING CHANGES. Measured on a program with 20
+  actor types and 100 message types (macOS arm64, rustc 1.99):
+
+  | profile | before | after |
+  |---|---|---|
+  | `release` + `strip = true` | 4.12 MB | 1.98 MB |
+  | + `lto = "fat"`, `codegen-units = 1` | 1.55 MB | 1.10 MB |
+
+  Consequences:
+  - `ActorRef<T>` is one pointer (was 56 bytes on 64-bit targets) and a clone
+    is one reference-count increment. In the same measurement `tell` went from
+    107 ns to 87 ns and `ask` from 279 ns to 264 ns on a current-thread runtime.
+  - Each handled message adds one `TypeId` comparison on the actor type, and
+    `subscribe_idle` adds one heap allocation per call. Neither is reachable
+    as an error from user code.
+  - Auto traits are unchanged: both reference types are `Send + Sync + Unpin`
+    for every actor type, and also `UnwindSafe + RefUnwindSafe` with `tokio`
+    1.40 or newer.
+- **`ActorWeak::upgrade` returns a reference with the channels requested at
+  spawn.** All strong references share one set of senders and release it
+  together, so `upgrade()` either fails (no strong reference left, or the actor
+  stopped) or returns an `ActorRef` whose `has_priority_channel()` and
+  `has_idle_channel()` match `SpawnOptions`. Previously an upgraded
+  reference could lack the priority or idle channel while the actor was alive:
+  when `upgrade()` raced with the drop of the last strong reference on another
+  thread, or through the removed test hook.
+- `rsactor-derive` now depends on `syn` 3 (was 2). The upgrade itself does not
+  change which `#[handler]` receivers are accepted; the receiver changes since
+  0.18.0 are listed separately. It does reject some syntax inside a
+  `#[message_handlers]` block; see BREAKING CHANGES. Builds of rsactor already
   compiled `syn` 3 through `futures-macro`, and still compile `syn` 2 through
   `tracing-attributes`.
 - **The process-wide default mailbox capacity is now read when the actor is
@@ -158,13 +253,14 @@ documentation and tests, so read each entry. Upgrade steps are in
   the envelope's `Arc` first, removing one atomic increment and decrement per
   message. Recorded values are unchanged.
 - `#[handler]` receiver validation now checks the receiver's type, so `self:
-  &mut Self` is accepted. The by-value `mut self` rejection is listed under
+  &mut Self` is accepted. The receivers it newly rejects are listed under
   BREAKING CHANGES.
 - `#[handler]` signature errors now point at the offending token instead of the
   `#[message_handlers]` line: a `&mut ActorRef<_>` third parameter, a
   method-level type or const parameter, and `impl Trait` in the message or
-  return type are rejected by the macro. All of these inputs already failed to
-  compile, with a less specific error.
+  return type are rejected by the macro. Most of these inputs already failed to
+  compile, with a less specific error; the ones that compiled in 0.18.x are
+  listed under BREAKING CHANGES.
 - The `tokio` requirement now states its actual minimum, `1.22`
   (`Handle::runtime_flavor`, `Semaphore::MAX_PERMITS`). It read `"1"`, so a
   lockfile pinned to tokio 1.21 or older satisfied it and then failed to
@@ -185,15 +281,18 @@ documentation and tests, so read each entry. Upgrade steps are in
   landed on the user's `#[derive(Actor)]`, where no source change could clear
   it. `on_start` now returns `core::future::ready(Ok(args))` from a plain `fn`;
   the actor sees the same result, and the documented "equivalent to" impl shows
-  the new form.
+  the new form. An `#[expect]` of that lint can become unfulfilled; see
+  [Migrating from 0.18.x](#migrating-from-018x).
 - **`#[message_handlers]` left `clippy::unused_async` (pedantic) unfixable on
   handlers that await nothing.** A handler must be an `async fn`, so the lint
   could only be silenced by hand. The macro now adds
   `#[cfg_attr(clippy, allow(clippy::unused_async))]` to a `#[handler]` method
   whose body contains no `await`; other methods in the block keep the lint and
-  a plain `rustc` build never sees the attribute. A crate with
-  `#![forbid(clippy::unused_async)]` gets E0453 on such a handler under clippy,
-  in place of the lint error it got before.
+  a plain `rustc` build never sees the attribute. Under clippy the added `allow`
+  leaves an `#[expect(clippy::unused_async)]` unfulfilled and conflicts with
+  `forbid`: a crate with `#![forbid(clippy::unused_async)]` gets E0453 on such a
+  handler, also when the handler awaits only inside a macro call and got no lint
+  error before. See [Migrating from 0.18.x](#migrating-from-018x).
 
   Not covered: `clippy::unused_async_trait_impl` (Rust 1.98+) also reports
   these inherent methods, which is a clippy false positive
@@ -277,8 +376,9 @@ documentation and tests, so read each entry. Upgrade steps are in
 - **A `#[cfg(...)]` on a `#[handler]` method did not reach its generated
   `impl Message<_>`.** With the cfg off, the method was removed but the impl
   still called it, so a feature-gated handler failed to compile ("no method
-  named …") in exactly the builds that disabled the feature. The cfg is now
-  copied onto the impl.
+  named …") in exactly the builds that disabled the feature, unless another
+  method had the same name (see BREAKING CHANGES). The cfg is now copied onto
+  the impl.
 - **A `where` clause on a `#[handler]` method did not reach its generated
   `impl Message<_>`.** A bound the impl block lacked (`where T: Clone` on one
   handler of a generic actor) failed with E0277 inside the generated call. The
@@ -328,12 +428,94 @@ them by searching for the affected calls.
   extern crate actors as rsactor;
   ```
 
+- **Remove calls to `ActorRef::drop_priority_sender_for_test`** (`test-utils`).
+  There is no replacement: a reference can no longer lose one channel while
+  keeping the others. A test of `ActorWeak::upgrade` drops every `ActorRef`,
+  awaits the `JoinHandle` (the actor task holds a reference of its own until
+  `on_start` returns), and asserts that `upgrade()` returns `None`.
+
 - **Move `#[message_handlers(...)]` arguments onto `#[handler(...)]`.**
+
+- **Change syntax in a `#[message_handlers]` block that `syn` 3 does not parse**,
+  also where a `#[cfg]` disables it. Move a `static` closure to a free function
+  or to an impl block without the attribute. Write `const impl Trait for Type`
+  in place of `impl const Trait for Type`. Remove the visibility from a nested
+  `pub impl Type { … }`. Any other form that fails with an "expected …" error
+  can be moved out of the block in the same way.
 
 - **Replace a by-value `mut self` handler receiver with `&mut self`.** Only a
   `Copy` actor could compile it, and its state changes were made on a copy and
   discarded; with `&mut self` they persist, so check the handler did not depend
   on that.
+
+- **Write `&mut self` in place of a `mut self: <type>` handler receiver** such as
+  `mut self: &Self`, `mut self: &&mut Self`, an alias for `&mut Self`,
+  `mut self: (&mut Self)` or a `$t:ty` macro fragment.
+
+- **Remove type and const parameters from `#[handler]` methods.** Write
+  `&ActorRef<Self>` in place of `&ActorRef<A>`, and use the concrete type or
+  value where the body or the rest of the signature named the parameter. A
+  parameter the impl block declares (`impl<T> MyActor<T>`) is still accepted.
+
+- **Write the third handler parameter as a path ending in `ActorRef`**
+  (`&ActorRef<Self>` or `&rsactor::ActorRef<Self>`) if it named an alias through
+  a module called `ActorRef` or an associated type of a trait called `ActorRef`.
+
+- **Name a concrete type on a `#[handler]` that returned `impl Trait`** (nightly
+  with `#![feature(impl_trait_in_assoc_type)]`). Return the concrete type or a
+  boxed trait object, or remove `#[handler]` and implement `Message<_>` by hand.
+  If the message or return type is concrete but written with the `impl` keyword,
+  as in `pick!(impl Reply)`, declare a type alias for it and use the alias in
+  the signature.
+
+- **Remove a handler's `where` predicate that fails with E0275 or E0277 in the
+  generated `impl Message<_>`**, such as `where Self: Message<Ping>` on the
+  `Ping` handler. A handler that compiled in 0.18.x does not need the
+  predicate: the generated impl called the method without declaring it, so the
+  impl block's own bounds already satisfy it.
+
+- **Remove a handler's `where` predicate that now triggers a lint on the
+  generated impl.** The lint is reported even if the method or the impl block
+  allows it: rustc's `deprecated` for a deprecated trait in the predicate, and
+  under clippy the lints that inspect bounds and paths, such as
+  `clippy::type_repetition_in_bounds`, `clippy::trait_duplication_in_bounds` and
+  `clippy::absolute_paths`. These are warnings, and errors under
+  `-D warnings`. To keep the predicate, allow the lint on the enclosing module
+  or the crate.
+
+- **Put `#[handler]` on every `#[cfg]` variant of a handler.** With the
+  attribute on only one variant, the other configuration now has no
+  `Message<_>` impl. 0.18.x rejected the attribute on both variants with E0119.
+
+  ```rust
+  #[cfg(feature = "x")]
+  #[handler]
+  async fn handle_ping(&mut self, _: Ping, _: &ActorRef<Self>) -> u32 { 1 }
+
+  #[cfg(not(feature = "x"))]
+  #[handler] // now required here as well
+  async fn handle_ping(&mut self, _: Ping, _: &ActorRef<Self>) -> u32 { 2 }
+  ```
+
+- **Under clippy, remove `#[expect(clippy::unused_async)]` from `#[handler]`
+  methods whose body contains no `await`.** The macro now allows the lint there,
+  so the expectation is reported as `unfulfilled_lint_expectations` (a warning,
+  an error under `-D warnings`). The same applies to an `expect` on the enclosing
+  impl block, module or crate when only such handlers triggered the lint. An
+  `#[allow]` needs no change.
+
+- **Under clippy, replace `forbid(clippy::unused_async)` with `deny`** if it
+  covers a `#[handler]` method whose body contains no `await`. The macro's
+  `allow` conflicts with `forbid` and fails with E0453, including on a handler
+  that passed before because its only `await` comes from a macro such as
+  `tokio::join!`. Forbidding the group (`forbid(clippy::pedantic)`) reports the
+  same conflict as the `forbidden_lint_groups` warning instead.
+
+- **Under clippy 1.98 or newer, remove
+  `#![expect(clippy::unused_async_trait_impl)]`** from a module or crate where
+  only `#[derive(Actor)]` triggered the lint. The derived `on_start` no longer
+  does, so the expectation is reported as `unfulfilled_lint_expectations`. It
+  stays fulfilled where a `#[handler]` method awaits nothing (see Fixed).
 
 - **A `#[handler]` returning a user-defined enum with its own `Err` variant
   fails with E0308 on the `#[message_handlers]` line.** This covers an enum

@@ -391,6 +391,9 @@ pub fn __log_handler_error(
     );
 }
 
+use actor_ref::ActorRefInner;
+use std::marker::PhantomData;
+use std::sync::Arc;
 use std::{future::Future, sync::atomic::AtomicU64, sync::OnceLock};
 
 use tokio::sync::{mpsc, oneshot};
@@ -442,22 +445,35 @@ impl std::fmt::Display for Identity {
 /// This trait allows different message types to be handled uniformly within the actor system,
 /// enabling storage of various message types in the same mailbox while preserving type safety
 /// through the `Message` trait implementation.
-trait PayloadHandler<A>: Send
-where
-    A: Actor,
-{
+///
+/// The trait has no type parameter for the actor, and neither does
+/// [`MailboxMessage`]. The mailbox channel is therefore one type,
+/// `mpsc::Sender<MailboxMessage>`, for every actor, and the channel code, the
+/// envelope's drop code and the shutdown drain are compiled once instead of
+/// once per actor type. The actor type is recorded in the implementor
+/// ([`Payload`]) and recovered by a downcast in `handle_message`.
+pub(crate) trait PayloadHandler: Send {
     /// Handles the message by calling the appropriate handler and optionally sending a reply.
     ///
     /// # Parameters
-    /// - `actor`: Mutable reference to the actor instance
-    /// - `actor_ref`: Reference to the actor for potential self-messaging
+    /// - `actor`: The actor instance, as `dyn Any`. Its concrete type must be
+    ///   the actor type this payload was boxed for.
+    /// - `actor_ref`: The sender set of that same actor, for potential self-messaging
     /// - `reply_channel`: Optional channel to send the result back for `ask` operations
-    fn handle_message(
+    ///
+    /// # Panics
+    ///
+    /// Panics if `actor` is not of the actor type the payload was boxed for.
+    /// A payload is boxed by [`erase_payload`] inside an `ActorRef<A>` send
+    /// method and written to that reference's own channel, whose only
+    /// receiver is the runtime loop of an actor of type `A`, so the types
+    /// match for every envelope the loop receives.
+    fn handle_message<'a>(
         self: Box<Self>,
-        actor: &mut A,
-        actor_ref: ActorRef<A>,
+        actor: &'a mut (dyn std::any::Any + Send),
+        actor_ref: Arc<ActorRefInner>,
         reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
-    ) -> BoxFuture<'_, ()>;
+    ) -> BoxFuture<'a, ()>;
 
     /// Type name of the erased message, for diagnostics (dead-letter records
     /// emitted by the shutdown drain, where only the boxed handler remains).
@@ -480,19 +496,67 @@ where
 /// idle-stream types as well.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-impl<A, T> PayloadHandler<A> for T
+/// An idle-event stream on its way through the idle-subscribe channel.
+///
+/// The stream's item type is the actor's `IdleEvent`, so the typed
+/// [`IdleEventStream<T>`](crate::actor::IdleEventStream) would make the
+/// channel type differ per actor. [`ActorRef::subscribe_idle`] boxes the
+/// stream once more as `dyn Any` and the runtime loop of the same actor
+/// downcasts it back, which costs one allocation per subscription.
+pub(crate) type ErasedIdleStream = Box<dyn std::any::Any + Send>;
+
+/// A message of type `T` addressed to an actor of type `A`.
+///
+/// `A` appears only in the type: it selects which `Message<T>` impl
+/// `handle_message` calls. A wrapper is needed because a blanket
+/// `impl<A, T> PayloadHandler for T` leaves `A` unconstrained, and one
+/// message type can be handled by several actor types. The marker is
+/// zero-sized, so boxing a `Payload<A, T>` allocates the same as boxing `T`.
+struct Payload<A, T> {
+    msg: T,
+    _actor: PhantomData<fn(&mut A)>,
+}
+
+/// Boxes `msg` as a payload that calls actor `A`'s handler for `T`.
+pub(crate) fn erase_payload<A, T>(msg: T) -> Box<dyn PayloadHandler>
 where
     A: Actor + Message<T>,
     T: Send + 'static,
 {
-    fn handle_message(
+    Box::new(Payload::<A, T> {
+        msg,
+        _actor: PhantomData,
+    })
+}
+
+/// Panics for a payload that reached an actor of another type. See
+/// `PayloadHandler::handle_message`. Out of line and non-generic so the
+/// panic code is not repeated in every handler instantiation.
+#[cold]
+#[inline(never)]
+fn payload_actor_type_mismatch(message_type: &'static str) -> ! {
+    panic!("rsactor internal error: a {message_type} payload was delivered to an actor of a type other than the one it was sent to");
+}
+
+impl<A, T> PayloadHandler for Payload<A, T>
+where
+    A: Actor + Message<T>,
+    T: Send + 'static,
+{
+    fn handle_message<'a>(
         self: Box<Self>,
-        actor: &mut A,
-        actor_ref: ActorRef<A>,
+        actor: &'a mut (dyn std::any::Any + Send),
+        actor_ref: Arc<ActorRefInner>,
         reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
-    ) -> BoxFuture<'_, ()> {
+    ) -> BoxFuture<'a, ()> {
+        let Some(actor) = actor.downcast_mut::<A>() else {
+            payload_actor_type_mismatch(std::any::type_name::<T>())
+        };
+        // `actor_ref` came out of an envelope delivered to an actor of type
+        // `A` (checked just above), so it is that actor's sender set.
+        let actor_ref = ActorRef::<A>::from_inner(actor_ref);
         async move {
-            let result = Message::handle(actor, *self, &actor_ref).await;
+            let result = Message::handle(actor, self.msg, &actor_ref).await;
             if let Some(channel) = reply_channel {
                 // `oneshot::Sender::send` fails only when the receiver has been
                 // dropped, i.e. the caller stopped waiting for the reply before
@@ -529,18 +593,19 @@ where
 /// This enum includes both user-defined messages (wrapped in `Envelope`)
 /// and control messages like `StopGracefully`. The `Terminate` control signal
 /// is handled through a separate dedicated channel.
-pub(crate) enum MailboxMessage<T>
-where
-    T: Actor,
-{
+///
+/// Not generic over the actor type; see [`PayloadHandler`] for why.
+pub(crate) enum MailboxMessage {
     /// A user-defined message to be processed by the actor.
     Envelope {
         /// The message payload containing the actual message data.
-        payload: Box<dyn PayloadHandler<T>>,
+        payload: Box<dyn PayloadHandler>,
         /// Optional channel to send the reply back to the caller (used for `ask` operations).
         reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
-        /// The actor reference for potential self-messaging or context.
-        actor_ref: ActorRef<T>,
+        /// The receiving actor's sender set, from which the handler's
+        /// `&ActorRef<T>` argument is built. Holding it keeps the actor from
+        /// terminating by ref-drop while the envelope is queued.
+        actor_ref: Arc<ActorRefInner>,
         /// Deadlock-detection slot: the callee-side edge-removal token for an
         /// `ask`, dropped by the runtime right after the reply is sent. Empty
         /// for `tell` envelopes; a plain `()` when the feature is off.
@@ -548,9 +613,10 @@ where
     },
     /// A signal for the actor to stop gracefully after processing existing messages in its mailbox.
     ///
-    /// The contained `ActorRef<T>` prevents the actor from being dropped until this message is processed.
+    /// The contained sender set (the one behind the `ActorRef<T>` that called `stop()`) prevents
+    /// the actor from being dropped until this message is processed.
     #[allow(dead_code)]
-    StopGracefully(ActorRef<T>),
+    StopGracefully(Arc<ActorRefInner>),
 }
 
 /// Control signals sent through a dedicated high-priority channel.
@@ -566,7 +632,7 @@ pub(crate) enum ControlSignal {
 /// Type alias for the sender side of an actor's mailbox channel.
 ///
 /// This is used by `ActorRef` to send messages to the actor's mailbox.
-pub(crate) type MailboxSender<T> = mpsc::Sender<MailboxMessage<T>>;
+pub(crate) type MailboxSender = mpsc::Sender<MailboxMessage>;
 
 /// Global configuration for the default mailbox capacity.
 ///

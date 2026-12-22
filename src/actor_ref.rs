@@ -7,6 +7,8 @@ use crate::Identity;
 use crate::{Actor, ControlSignal, MailboxMessage, MailboxSender, Message};
 use futures::stream::{BoxStream, Stream, StreamExt};
 use std::fmt;
+use std::marker::PhantomData;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{mpsc, oneshot};
@@ -212,8 +214,6 @@ where
 
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricsCollector;
-#[cfg(feature = "metrics")]
-use std::sync::Arc;
 
 /// A type-safe reference to an actor of type `T`.
 ///
@@ -271,39 +271,63 @@ use std::sync::Arc;
 /// - When you want compile-time message validation
 /// - When working with strongly-typed actor systems
 pub struct ActorRef<T: Actor> {
+    /// The channel senders, shared by every clone of this reference.
+    pub(crate) inner: Arc<ActorRefInner>,
+    /// Ties the reference to its actor type for compile-time message checks.
+    /// A `fn` pointer keeps `ActorRef<T>` `Send + Sync` whatever `T` is, as it
+    /// was when the senders were fields of this struct. `T` in both argument
+    /// and return position makes the reference invariant in `T`: a subtype
+    /// coercion would change the `TypeId` that `PayloadHandler::handle_message`
+    /// and `unerase_idle_stream` downcast to, and make them panic.
+    _actor: PhantomData<fn(T) -> T>,
+}
+
+/// The state behind an [`ActorRef`]: the actor's identity and the sender half
+/// of each of its channels.
+///
+/// It has no type parameter for the actor. `ActorRef<T>` is one `Arc` of this
+/// struct plus a `PhantomData` marker, so the channel code, the drop code and
+/// the shared body of `tell` and `ask` are compiled once for all actor types.
+/// Mailbox envelopes hold the same `Arc` (see [`MailboxMessage`]).
+///
+/// All strong references to one actor share one `ActorRefInner`, so its
+/// senders are created together and dropped together: the actor's channels
+/// lose their last strong sender when the last `Arc` is dropped.
+pub(crate) struct ActorRefInner {
     /// The unique identifier for this actor instance
-    id: Identity,
+    pub(crate) id: Identity,
     /// Channel for sending messages to the actor's mailbox
-    sender: MailboxSender<T>,
+    pub(crate) sender: MailboxSender,
     /// Optional channel for sending priority messages to the actor.
     /// `None` when the actor was spawned without `SpawnOptions::with_priority()`.
-    pub(crate) priority_sender: Option<MailboxSender<T>>,
+    pub(crate) priority_sender: Option<MailboxSender>,
     /// Channel for sending control signals (e.g., terminate) to the actor
     pub(crate) terminate_sender: mpsc::Sender<ControlSignal>,
     /// Optional channel for registering new idle-event streams with the actor's runtime.
     /// Each subscribed stream is merged into the runtime's `SelectAll` and its
     /// events drive [`Actor::on_idle`](crate::Actor::on_idle).
     /// `None` when the actor was spawned without `SpawnOptions::with_idle()`.
-    pub(crate) idle_subscribe_sender: Option<mpsc::Sender<IdleEventStream<T>>>,
+    pub(crate) idle_subscribe_sender: Option<mpsc::Sender<crate::ErasedIdleStream>>,
     /// Per-actor metrics collector (when metrics feature is enabled)
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Arc<MetricsCollector>,
 }
 
-// Manual `Debug` rather than `#[derive(Debug)]`: every field is unconditionally
-// `Debug` (tokio's `Sender`/`WeakSender` are `Debug` for all `T`), so the derive's
-// implicit `T: Debug` bound would needlessly deny `Debug` to `ActorRef<T>` for
-// actor types that are not themselves `Debug`.
+// Manual `Debug` rather than `#[derive(Debug)]`: no field holds a `T` (the
+// actor type appears only in a `PhantomData`), so the derive's implicit
+// `T: Debug` bound would needlessly deny `Debug` to `ActorRef<T>` for actor
+// types that are not themselves `Debug`.
 impl<T: Actor> fmt::Debug for ActorRef<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = &*self.inner;
         let mut s = f.debug_struct("ActorRef");
-        s.field("id", &self.id)
-            .field("sender", &self.sender)
-            .field("priority_sender", &self.priority_sender)
-            .field("terminate_sender", &self.terminate_sender)
-            .field("idle_subscribe_sender", &self.idle_subscribe_sender);
+        s.field("id", &inner.id)
+            .field("sender", &inner.sender)
+            .field("priority_sender", &inner.priority_sender)
+            .field("terminate_sender", &inner.terminate_sender)
+            .field("idle_subscribe_sender", &inner.idle_subscribe_sender);
         #[cfg(feature = "metrics")]
-        s.field("metrics", &self.metrics);
+        s.field("metrics", &inner.metrics);
         s.finish()
     }
 }
@@ -312,13 +336,13 @@ impl<T: Actor> ActorRef<T> {
     /// Creates a new type-safe ActorRef.
     pub(crate) fn new(
         id: Identity,
-        sender: MailboxSender<T>,
-        priority_sender: Option<MailboxSender<T>>,
+        sender: MailboxSender,
+        priority_sender: Option<MailboxSender>,
         terminate_sender: mpsc::Sender<ControlSignal>,
-        idle_subscribe_sender: Option<mpsc::Sender<IdleEventStream<T>>>,
+        idle_subscribe_sender: Option<mpsc::Sender<crate::ErasedIdleStream>>,
         #[cfg(feature = "metrics")] metrics: Arc<MetricsCollector>,
     ) -> Self {
-        ActorRef {
+        Self::from_inner(Arc::new(ActorRefInner {
             id,
             sender,
             priority_sender,
@@ -326,12 +350,29 @@ impl<T: Actor> ActorRef<T> {
             idle_subscribe_sender,
             #[cfg(feature = "metrics")]
             metrics,
+        }))
+    }
+
+    /// Wraps the shared sender set in a reference typed for actor `T`.
+    ///
+    /// The caller must pass the `ActorRefInner` of an actor whose type is
+    /// `T`. Nothing checks this here; a mismatch surfaces as a panic when a
+    /// message sent through the returned reference reaches the actor (see
+    /// `PayloadHandler::handle_message`). [`ActorRef::new`] passes the sender
+    /// set just created for an actor of type `T`; every other call site
+    /// obtains `inner` from an `ActorRef<T>` or `ActorWeak<T>` of the same
+    /// `T`, or from an envelope delivered to an actor of type `T`.
+    #[inline]
+    pub(crate) fn from_inner(inner: Arc<ActorRefInner>) -> Self {
+        ActorRef {
+            inner,
+            _actor: PhantomData,
         }
     }
 
     /// Returns the unique ID of the actor.
     pub fn identity(&self) -> Identity {
-        self.id
+        self.inner.id
     }
 
     /// Returns `true` if this actor was spawned with the priority channel enabled
@@ -342,7 +383,7 @@ impl<T: Actor> ActorRef<T> {
     /// [`Error::PriorityChannelNotEnabled`](crate::Error::PriorityChannelNotEnabled).
     #[inline]
     pub fn has_priority_channel(&self) -> bool {
-        self.priority_sender.is_some()
+        self.inner.priority_sender.is_some()
     }
 
     /// Returns `true` if this actor was spawned with the idle-event channel enabled
@@ -354,20 +395,7 @@ impl<T: Actor> ActorRef<T> {
     /// [`Error::IdleChannelNotEnabled`](crate::Error::IdleChannelNotEnabled).
     #[inline]
     pub fn has_idle_channel(&self) -> bool {
-        self.idle_subscribe_sender.is_some()
-    }
-
-    /// Test-only: drops this `ActorRef`'s strong priority sender without affecting
-    /// the regular mailbox or the terminate channel.
-    ///
-    /// Used to write deterministic tests for the
-    /// [`ActorWeak::upgrade`](crate::ActorWeak::upgrade) policy where every strong
-    /// priority sender is dropped while the actor is still alive on its other
-    /// channels. Production code has no reason to drop one channel without the
-    /// others — clone or drop the entire `ActorRef` instead.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn drop_priority_sender_for_test(&mut self) {
-        self.priority_sender = None;
+        self.inner.idle_subscribe_sender.is_some()
     }
 
     /// Checks if the actor is still alive by verifying if its channels are open.
@@ -386,7 +414,7 @@ impl<T: Actor> ActorRef<T> {
     #[inline]
     pub fn is_alive(&self) -> bool {
         // Both channels must be open for the actor to be considered alive
-        !self.sender.is_closed() && !self.terminate_sender.is_closed()
+        !self.inner.sender.is_closed() && !self.inner.terminate_sender.is_closed()
     }
 
     /// Creates a weak, type-safe reference to this actor.
@@ -405,13 +433,11 @@ impl<T: Actor> ActorRef<T> {
     /// syntax.
     pub fn downgrade(&self) -> ActorWeak<T> {
         ActorWeak {
-            id: self.id,
-            sender: self.sender.downgrade(),
-            priority_sender: self.priority_sender.as_ref().map(|s| s.downgrade()),
-            terminate_sender: self.terminate_sender.downgrade(),
-            idle_subscribe_sender: self.idle_subscribe_sender.as_ref().map(|s| s.downgrade()),
+            id: self.inner.id,
+            inner: Arc::downgrade(&self.inner),
             #[cfg(feature = "metrics")]
-            metrics: self.metrics.clone(),
+            metrics: self.inner.metrics.clone(),
+            _actor: PhantomData,
         }
     }
 
@@ -439,7 +465,7 @@ impl<T: Actor> ActorRef<T> {
     /// [`stop`](Self::stop) / [`kill`](Self::kill) rather than waiting for
     /// ref-drop termination from a live ref.
     pub async fn wait_stopped(&self) {
-        self.sender.closed().await
+        self.inner.sender.closed().await
     }
 
     /// Registers a [`Stream`] of idle events to be merged into the actor's
@@ -532,7 +558,7 @@ impl<T: Actor> ActorRef<T> {
     {
         let boxed: IdleEventStream<T> = stream.boxed();
 
-        let Some(idle_subscribe_sender) = self.idle_subscribe_sender.as_ref() else {
+        let Some(idle_subscribe_sender) = self.inner.idle_subscribe_sender.as_ref() else {
             warn!("subscribe_idle called on actor without an idle channel");
             return Err(IdleSubscribeError::new(
                 Error::IdleChannelNotEnabled {
@@ -545,22 +571,29 @@ impl<T: Actor> ActorRef<T> {
         // `try_send` hands the stream back on failure; thread it through to
         // the caller instead of dropping it — idle streams often wrap
         // exclusive resources that cannot be reconstructed for a retry.
-        idle_subscribe_sender.try_send(boxed).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(stream) => IdleSubscribeError::new(
-                Error::ChannelFull {
-                    identity: self.identity(),
-                    channel: Channel::IdleSubscribe,
-                },
-                stream,
-            ),
-            mpsc::error::TrySendError::Closed(stream) => IdleSubscribeError::new(
-                Error::Send {
-                    identity: self.identity(),
-                    details: "Idle subscribe channel closed (actor is no longer alive)",
-                },
-                stream,
-            ),
-        })
+        //
+        // The channel's item type does not name `T::IdleEvent` (see
+        // `ErasedIdleStream`), so the stream is boxed as `dyn Any` here and
+        // unboxed by the runtime loop, or right below when the send fails.
+        let unerase = crate::actor::unerase_idle_stream::<T>;
+        idle_subscribe_sender
+            .try_send(Box::new(boxed))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(stream) => IdleSubscribeError::new(
+                    Error::ChannelFull {
+                        identity: self.identity(),
+                        channel: Channel::IdleSubscribe,
+                    },
+                    unerase(stream),
+                ),
+                mpsc::error::TrySendError::Closed(stream) => IdleSubscribeError::new(
+                    Error::Send {
+                        identity: self.identity(),
+                        details: "Idle subscribe channel closed (actor is no longer alive)",
+                    },
+                    unerase(stream),
+                ),
+            })
     }
 
     /// Sends a message to the actor without awaiting a reply (fire-and-forget).
@@ -615,13 +648,39 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T: Message<M>,
     {
+        self.inner
+            .tell(
+                crate::erase_payload::<T, M>(msg),
+                std::any::type_name::<M>(),
+                detect_self_deadlock,
+            )
+            .await
+    }
+}
+
+/// Send paths that do not depend on the actor type or the message type.
+///
+/// [`ActorRef::tell`] and [`ActorRef::ask`] box the message into a
+/// `dyn PayloadHandler` and forward here. Keeping the bodies in non-generic
+/// functions means they are compiled once, not once per (actor, message) pair.
+impl ActorRefInner {
+    /// Admits an already-boxed `tell` payload into the mailbox.
+    ///
+    /// `message_type` is the type name of the boxed message, for dead-letter
+    /// records. `detect_self_deadlock` is described on `ActorRef::tell_inner`.
+    async fn tell(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        detect_self_deadlock: bool,
+    ) -> Result<()> {
         #[cfg(not(feature = "deadlock-detection"))]
         let _ = detect_self_deadlock;
 
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
-            reply_channel: None,     // reply_channel is None for tell
-            actor_ref: self.clone(), // Include the actor ref for context
+            payload,
+            reply_channel: None,         // reply_channel is None for tell
+            actor_ref: Arc::clone(self), // Include the actor ref for context
             ask_edge: Default::default(),
         };
 
@@ -647,13 +706,14 @@ impl<T: Actor> ActorRef<T> {
         };
 
         let result = if self.sender.send(envelope).await.is_err() {
-            crate::dead_letter::record::<M>(
-                self.identity(),
+            crate::dead_letter::record_erased(
+                self.id,
                 crate::dead_letter::DeadLetterReason::ActorStopped,
                 Operation::Tell,
+                message_type,
             );
             Err(Error::Send {
-                identity: self.identity(),
+                identity: self.id,
                 details: "Mailbox channel closed",
             })
         } else {
@@ -693,6 +753,99 @@ impl<T: Actor> ActorRef<T> {
         }
     }
 
+    /// Sends an already-boxed `ask` payload and waits for the reply, which is
+    /// returned still boxed; the caller downcasts it to the reply type.
+    ///
+    /// `message_type` is the type name of the boxed message, for dead-letter
+    /// records. `operation` is described on `ActorRef::ask_inner`.
+    async fn ask(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        operation: Operation,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
+        // Deadlock detection: register this `ask` as a wait-for edge and hold
+        // the guard until the reply is received (or this future is dropped).
+        // Panics if it would close an ask cycle. The envelope carries a token
+        // so the callee removes the edge the moment it sends the reply —
+        // waiting for this future to resume would leave a stale-edge window
+        // that produces false-positive cycle panics.
+        #[cfg(feature = "deadlock-detection")]
+        let _guard = crate::register_ask_edge(self.id, operation.as_str());
+        #[cfg(feature = "deadlock-detection")]
+        let ask_edge = _guard.as_ref().map(|g| g.token());
+        #[cfg(not(feature = "deadlock-detection"))]
+        let ask_edge = ();
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let envelope = MailboxMessage::Envelope {
+            payload,
+            reply_channel: Some(reply_tx),
+            actor_ref: Arc::clone(self), // Include the actor ref for context
+            ask_edge,
+        };
+
+        debug!("Sending ask message and waiting for reply");
+
+        if self.sender.send(envelope).await.is_err() {
+            crate::dead_letter::record_erased(
+                self.id,
+                crate::dead_letter::DeadLetterReason::ActorStopped,
+                operation,
+                message_type,
+            );
+
+            warn!("Failed to send ask message: mailbox channel closed");
+
+            return Err(Error::Send {
+                identity: self.id,
+                details: "Mailbox channel closed",
+            });
+        }
+
+        match reply_rx.await {
+            Ok(reply_any) => {
+                // Logged on receipt, before the caller downcasts the reply.
+                // The downcast cannot fail for a reply produced by the handler
+                // the typed `ask` selected, so this still means success.
+                debug!("Ask reply received successfully");
+                Ok(reply_any)
+            }
+            Err(_recv_err) => {
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::ReplyDropped,
+                    operation,
+                    message_type,
+                );
+
+                warn!("Ask reply channel closed unexpectedly");
+                Err(Error::Receive {
+                    identity: self.id,
+                    details: "Reply channel closed unexpectedly",
+                })
+            }
+        }
+    }
+
+    /// Builds the error for an `ask` reply whose boxed value is not of the
+    /// expected reply type, and logs it. Out of line and non-generic so the
+    /// log callsite is not repeated in every `ask` instantiation.
+    #[cold]
+    #[inline(never)]
+    fn reply_downcast_failed(&self, expected_type: &'static str) -> Error {
+        warn!(
+            expected_type = %expected_type,
+            "Ask reply type downcast failed"
+        );
+        Error::Downcast {
+            identity: self.id,
+            expected_type,
+        }
+    }
+}
+
+impl<T: Actor> ActorRef<T> {
     /// Sends a message to the actor without awaiting a reply (fire-and-forget) with a timeout.
     ///
     /// Similar to [`ActorRef::tell`], but allows specifying a timeout for the send operation.
@@ -807,77 +960,19 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        // Deadlock detection: register this `ask` as a wait-for edge and hold
-        // the guard until the reply is received (or this future is dropped).
-        // Panics if it would close an ask cycle. The envelope carries a token
-        // so the callee removes the edge the moment it sends the reply —
-        // waiting for this future to resume would leave a stale-edge window
-        // that produces false-positive cycle panics.
-        #[cfg(feature = "deadlock-detection")]
-        let _guard = crate::register_ask_edge(self.identity(), operation.as_str());
-        #[cfg(feature = "deadlock-detection")]
-        let ask_edge = _guard.as_ref().map(|g| g.token());
-        #[cfg(not(feature = "deadlock-detection"))]
-        let ask_edge = ();
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
-            reply_channel: Some(reply_tx),
-            actor_ref: self.clone(), // Include the actor ref for context
-            ask_edge,
-        };
-
-        debug!("Sending ask message and waiting for reply");
-
-        if self.sender.send(envelope).await.is_err() {
-            crate::dead_letter::record::<M>(
-                self.identity(),
-                crate::dead_letter::DeadLetterReason::ActorStopped,
+        let reply_any = self
+            .inner
+            .ask(
+                crate::erase_payload::<T, M>(msg),
+                std::any::type_name::<M>(),
                 operation,
-            );
-
-            warn!("Failed to send ask message: mailbox channel closed");
-
-            return Err(Error::Send {
-                identity: self.identity(),
-                details: "Mailbox channel closed",
-            });
-        }
-
-        match reply_rx.await {
-            Ok(reply_any) => {
-                // Successfully received reply from actor
-                match reply_any.downcast::<T::Reply>() {
-                    Ok(reply) => {
-                        debug!("Ask reply received successfully");
-                        Ok(*reply)
-                    }
-                    Err(_) => {
-                        warn!(
-                            expected_type = %std::any::type_name::<T::Reply>(),
-                            "Ask reply type downcast failed"
-                        );
-                        Err(Error::Downcast {
-                            identity: self.identity(),
-                            expected_type: std::any::type_name::<T::Reply>(),
-                        })
-                    }
-                }
-            }
-            Err(_recv_err) => {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::ReplyDropped,
-                    operation,
-                );
-
-                warn!("Ask reply channel closed unexpectedly");
-                Err(Error::Receive {
-                    identity: self.identity(),
-                    details: "Reply channel closed unexpectedly",
-                })
-            }
+            )
+            .await?;
+        match reply_any.downcast::<T::Reply>() {
+            Ok(reply) => Ok(*reply),
+            Err(_) => Err(self
+                .inner
+                .reply_downcast_failed(std::any::type_name::<T::Reply>())),
         }
     }
 
@@ -1026,7 +1121,7 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T: Message<M>,
     {
-        let Some(priority_sender) = self.priority_sender.as_ref() else {
+        let Some(priority_sender) = self.inner.priority_sender.as_ref() else {
             warn!("tell_priority called on actor without a priority channel");
             return Err(Error::PriorityChannelNotEnabled {
                 identity: self.identity(),
@@ -1034,9 +1129,9 @@ impl<T: Actor> ActorRef<T> {
         };
 
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
+            payload: crate::erase_payload::<T, M>(msg),
             reply_channel: None,
-            actor_ref: self.clone(),
+            actor_ref: self.inner.clone(),
             ask_edge: Default::default(),
         };
 
@@ -1151,7 +1246,7 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        let Some(priority_sender) = self.priority_sender.as_ref() else {
+        let Some(priority_sender) = self.inner.priority_sender.as_ref() else {
             warn!("ask_priority called on actor without a priority channel");
             return Err(Error::PriorityChannelNotEnabled {
                 identity: self.identity(),
@@ -1173,9 +1268,9 @@ impl<T: Actor> ActorRef<T> {
         let result = tokio::time::timeout(timeout, async {
             let (reply_tx, reply_rx) = oneshot::channel();
             let envelope = MailboxMessage::Envelope {
-                payload: Box::new(msg),
+                payload: crate::erase_payload::<T, M>(msg),
                 reply_channel: Some(reply_tx),
-                actor_ref: self.clone(),
+                actor_ref: self.inner.clone(),
                 ask_edge,
             };
 
@@ -1280,16 +1375,16 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T: Message<M>,
     {
-        let Some(priority_sender) = self.priority_sender.as_ref() else {
+        let Some(priority_sender) = self.inner.priority_sender.as_ref() else {
             return Err(Error::PriorityChannelNotEnabled {
                 identity: self.identity(),
             });
         };
 
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
+            payload: crate::erase_payload::<T, M>(msg),
             reply_channel: None,
-            actor_ref: self.clone(),
+            actor_ref: self.inner.clone(),
             ask_edge: Default::default(),
         };
 
@@ -1423,7 +1518,7 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        if self.priority_sender.is_none() {
+        if self.inner.priority_sender.is_none() {
             return Err(Error::PriorityChannelNotEnabled {
                 identity: self.identity(),
             });
@@ -1493,7 +1588,11 @@ impl<T: Actor> ActorRef<T> {
         info!(actor_id = %self.identity(), "Killing actor");
 
         // Use the dedicated terminate_sender with try_send
-        match self.terminate_sender.try_send(ControlSignal::Terminate) {
+        match self
+            .inner
+            .terminate_sender
+            .try_send(ControlSignal::Terminate)
+        {
             Ok(_) => {
                 info!(
                     "Kill signal enqueued; takes effect when the actor next polls control \
@@ -1542,25 +1641,25 @@ impl<T: Actor> ActorRef<T> {
         tracing::instrument(level = "info", name = "actor_stop", skip(self))
     )]
     pub async fn stop(&self) {
-        let stop_msg = MailboxMessage::StopGracefully(self.clone());
+        let stop_msg = MailboxMessage::StopGracefully(self.inner.clone());
 
         // Deadlock detection: probe admission first; see `tell_inner`. A
         // `Closed` result falls through to `send().await`, which fails fast on
         // the standard already-stopped path below.
         #[cfg(feature = "deadlock-detection")]
-        let stop_msg = match self.sender.try_send(stop_msg) {
+        let stop_msg = match self.inner.sender.try_send(stop_msg) {
             Ok(()) => {
                 info!(actor_id = %self.identity(), "Actor stop signal sent successfully");
                 return;
             }
             Err(mpsc::error::TrySendError::Full(m)) => {
-                self.panic_if_self_send_on_full("stop");
+                self.inner.panic_if_self_send_on_full("stop");
                 m
             }
             Err(mpsc::error::TrySendError::Closed(m)) => m,
         };
 
-        match self.sender.send(stop_msg).await {
+        match self.inner.sender.send(stop_msg).await {
             Ok(_) => {
                 info!(actor_id = %self.identity(), "Actor stop signal sent successfully");
             }
@@ -1649,9 +1748,9 @@ impl<T: Actor> ActorRef<T> {
         T: Message<M>,
     {
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
-            reply_channel: None,     // reply_channel is None for tell
-            actor_ref: self.clone(), // Include the actor ref for context
+            payload: crate::erase_payload::<T, M>(msg),
+            reply_channel: None,           // reply_channel is None for tell
+            actor_ref: self.inner.clone(), // Include the actor ref for context
             ask_edge: Default::default(),
         };
 
@@ -1662,7 +1761,7 @@ impl<T: Actor> ActorRef<T> {
         // `block_in_place` on multi-thread-runtime workers, which migrates
         // the whole worker loop to another thread and back (microseconds of
         // scheduler churn) even when the send itself is immediately ready.
-        let envelope = match self.sender.try_send(envelope) {
+        let envelope = match self.inner.sender.try_send(envelope) {
             Ok(()) => {
                 debug!("Blocking tell message sent successfully");
                 return Ok(());
@@ -1684,7 +1783,7 @@ impl<T: Actor> ActorRef<T> {
                 // same unrecoverable deadlock as the async `tell` case.
                 #[cfg(feature = "deadlock-detection")]
                 if timeout.is_none() {
-                    self.panic_if_self_send_on_full("blocking_tell");
+                    self.inner.panic_if_self_send_on_full("blocking_tell");
                 }
                 env
             }
@@ -1694,7 +1793,7 @@ impl<T: Actor> ActorRef<T> {
         let identity = self.identity();
         match timeout {
             Some(timeout) => {
-                let sender = self.sender.clone();
+                let sender = self.inner.sender.clone();
                 let admit = async move {
                     match tokio::time::timeout(timeout, sender.send(envelope)).await {
                         Ok(Ok(())) => {
@@ -1748,7 +1847,7 @@ impl<T: Actor> ActorRef<T> {
             None => {
                 if let Some(handle) = current_multi_thread_handle() {
                     return block_on_current_runtime(handle, async {
-                        self.sender.send(envelope).await.map_err(|_| {
+                        self.inner.sender.send(envelope).await.map_err(|_| {
                             crate::dead_letter::record::<M>(
                                 identity,
                                 crate::dead_letter::DeadLetterReason::ActorStopped,
@@ -1771,7 +1870,7 @@ impl<T: Actor> ActorRef<T> {
                 // actor. Do NOT route around that panic with a dedicated
                 // thread: the park would turn the loud failure into a silent,
                 // kill-proof deadlock of every actor on the caller's runtime.
-                let result = self.sender.blocking_send(envelope).map_err(|_| {
+                let result = self.inner.sender.blocking_send(envelope).map_err(|_| {
                     crate::dead_letter::record::<M>(
                         identity,
                         crate::dead_letter::DeadLetterReason::ActorStopped,
@@ -1911,13 +2010,13 @@ impl<T: Actor> ActorRef<T> {
         // is admitted, so it has no side effects.
         let (reply_tx, reply_rx) = oneshot::channel();
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
+            payload: crate::erase_payload::<T, M>(msg),
             reply_channel: Some(reply_tx),
-            actor_ref: self.clone(), // Include the actor ref for context
+            actor_ref: self.inner.clone(), // Include the actor ref for context
             ask_edge: Default::default(),
         };
 
-        self.sender.blocking_send(envelope).map_err(|_| {
+        self.inner.sender.blocking_send(envelope).map_err(|_| {
             crate::dead_letter::record::<M>(
                 self.identity(),
                 crate::dead_letter::DeadLetterReason::ActorStopped,
@@ -2115,7 +2214,7 @@ impl<T: Actor> ActorRef<T> {
     /// ```
     #[cfg(feature = "metrics")]
     pub fn metrics(&self) -> crate::MetricsSnapshot {
-        self.metrics.snapshot()
+        self.inner.metrics.snapshot()
     }
 
     /// Returns the number of **regular-mailbox** messages processed by this
@@ -2125,7 +2224,7 @@ impl<T: Actor> ActorRef<T> {
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn message_count(&self) -> u64 {
-        self.metrics.message_count()
+        self.inner.metrics.message_count()
     }
 
     /// Returns the average message processing time.
@@ -2134,14 +2233,14 @@ impl<T: Actor> ActorRef<T> {
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn avg_processing_time(&self) -> std::time::Duration {
-        self.metrics.avg_processing_time()
+        self.inner.metrics.avg_processing_time()
     }
 
     /// Returns the maximum message processing time observed.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn max_processing_time(&self) -> std::time::Duration {
-        self.metrics.max_processing_time()
+        self.inner.metrics.max_processing_time()
     }
 
     /// Returns the total number of priority messages processed by this actor.
@@ -2151,21 +2250,21 @@ impl<T: Actor> ActorRef<T> {
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn priority_message_count(&self) -> u64 {
-        self.metrics.priority_message_count()
+        self.inner.metrics.priority_message_count()
     }
 
     /// Returns the average priority message processing time.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn avg_priority_processing_time(&self) -> std::time::Duration {
-        self.metrics.avg_priority_processing_time()
+        self.inner.metrics.avg_priority_processing_time()
     }
 
     /// Returns the maximum priority message processing time observed.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn max_priority_processing_time(&self) -> std::time::Duration {
-        self.metrics.max_priority_processing_time()
+        self.inner.metrics.max_priority_processing_time()
     }
 
     /// Returns the total number of idle events dispatched to
@@ -2176,28 +2275,28 @@ impl<T: Actor> ActorRef<T> {
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn idle_event_count(&self) -> u64 {
-        self.metrics.idle_event_count()
+        self.inner.metrics.idle_event_count()
     }
 
     /// Returns the average `on_idle` processing time per dispatched event.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn avg_idle_processing_time(&self) -> std::time::Duration {
-        self.metrics.avg_idle_processing_time()
+        self.inner.metrics.avg_idle_processing_time()
     }
 
     /// Returns the maximum `on_idle` processing time observed.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn max_idle_processing_time(&self) -> std::time::Duration {
-        self.metrics.max_idle_processing_time()
+        self.inner.metrics.max_idle_processing_time()
     }
 
     /// Returns the time elapsed since the actor started.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn uptime(&self) -> std::time::Duration {
-        self.metrics.uptime()
+        self.inner.metrics.uptime()
     }
 
     /// Returns the timestamp of the last completed unit of work — a message
@@ -2207,22 +2306,14 @@ impl<T: Actor> ActorRef<T> {
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn last_activity(&self) -> Option<std::time::SystemTime> {
-        self.metrics.last_activity()
+        self.inner.metrics.last_activity()
     }
 }
 
 impl<T: Actor> Clone for ActorRef<T> {
     #[inline]
     fn clone(&self) -> Self {
-        ActorRef {
-            id: self.id,
-            sender: self.sender.clone(),
-            priority_sender: self.priority_sender.clone(),
-            terminate_sender: self.terminate_sender.clone(),
-            idle_subscribe_sender: self.idle_subscribe_sender.clone(),
-            #[cfg(feature = "metrics")]
-            metrics: self.metrics.clone(),
-        }
+        ActorRef::from_inner(Arc::clone(&self.inner))
     }
 }
 
@@ -2358,18 +2449,16 @@ impl<T: Actor> From<IdleSubscribeError<T>> for Error {
 pub struct ActorWeak<T: Actor> {
     /// The unique identifier for this actor instance
     id: Identity,
-    /// Weak reference to the actor's mailbox sender
-    sender: tokio::sync::mpsc::WeakSender<MailboxMessage<T>>,
-    /// Weak reference to the actor's optional priority sender (None if priority disabled)
-    priority_sender: Option<tokio::sync::mpsc::WeakSender<MailboxMessage<T>>>,
-    /// Weak reference to the actor's terminate signal sender
-    terminate_sender: tokio::sync::mpsc::WeakSender<ControlSignal>,
-    /// Weak reference to the actor's optional idle-subscribe channel sender
-    /// (None if the idle channel was not enabled via `SpawnOptions::with_idle()`).
-    idle_subscribe_sender: Option<tokio::sync::mpsc::WeakSender<IdleEventStream<T>>>,
+    /// Weak reference to the sender set that every strong [`ActorRef`] of
+    /// this actor shares. It upgrades while at least one of them exists
+    /// (mailbox envelopes not yet processed count as well, since each holds
+    /// the same `Arc`).
+    inner: Weak<ActorRefInner>,
     /// Strong reference to metrics (survives actor drop for post-mortem analysis)
     #[cfg(feature = "metrics")]
     metrics: Arc<MetricsCollector>,
+    /// See the field of the same name on [`ActorRef`].
+    _actor: PhantomData<fn(T) -> T>,
 }
 
 // Manual `Debug` for the same reason as [`ActorRef`]: avoid the derive's
@@ -2377,11 +2466,7 @@ pub struct ActorWeak<T: Actor> {
 impl<T: Actor> fmt::Debug for ActorWeak<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("ActorWeak");
-        s.field("id", &self.id)
-            .field("sender", &self.sender)
-            .field("priority_sender", &self.priority_sender)
-            .field("terminate_sender", &self.terminate_sender)
-            .field("idle_subscribe_sender", &self.idle_subscribe_sender);
+        s.field("id", &self.id).field("inner", &self.inner);
         #[cfg(feature = "metrics")]
         s.field("metrics", &self.metrics);
         s.finish()
@@ -2398,21 +2483,18 @@ impl<T: Actor> ActorWeak<T> {
     /// will be processed: after `stop()`/`kill()` is observed, a `tell` through the returned
     /// reference can still return `Ok` and then be discarded at shutdown.
     ///
-    /// The priority and idle-subscribe channels are treated as *secondary* channels: if the
-    /// original actor was spawned with one of them enabled but every strong sender for it has
-    /// been dropped, `upgrade()` still succeeds. The resulting [`ActorRef`] reports the channel
-    /// as absent ([`has_priority_channel()`](ActorRef::has_priority_channel) /
-    /// [`has_idle_channel()`](ActorRef::has_idle_channel) returning `false`): priority calls
-    /// fail with [`Error::PriorityChannelNotEnabled`](crate::Error::PriorityChannelNotEnabled),
-    /// and [`subscribe_idle`](ActorRef::subscribe_idle) fails with an [`IdleSubscribeError`]
-    /// carrying [`Error::IdleChannelNotEnabled`](crate::Error::IdleChannelNotEnabled).
+    /// The runtime holds strong references of its own: one until `on_start` returns, and
+    /// one in every message or stop signal that is queued or being handled. `upgrade()` can
+    /// therefore still return `Some` after the caller's last [`ActorRef`] is dropped.
     ///
-    /// The mailbox and terminate channels are the *primary* channels and must both upgrade for
-    /// `upgrade()` to succeed. In practice their strong-sender counts move in lockstep — every
-    /// [`ActorRef`] clone owns one of each — so they live and die together; the joint check is
-    /// defensive rather than restrictive.
+    /// Every strong [`ActorRef`] of an actor shares one set of channel senders (mailbox,
+    /// terminate, and the priority and idle-subscribe senders when enabled at spawn), so
+    /// the senders exist together and are released together when the last strong reference
+    /// is dropped. The upgraded [`ActorRef`] is another reference to that same set: its
+    /// [`has_priority_channel()`](ActorRef::has_priority_channel) and
+    /// [`has_idle_channel()`](ActorRef::has_idle_channel) report what was requested at spawn.
     ///
-    /// Besides the reference counts, this also fails once the actor's runtime
+    /// Besides the reference count, this also fails once the actor's runtime
     /// loop has exited and closed its channel receivers (graceful stop, kill,
     /// or a lifecycle failure) — even while strong [`ActorRef`] clones still
     /// linger in registries elsewhere. A reference to a fully stopped actor
@@ -2420,31 +2502,16 @@ impl<T: Actor> ActorWeak<T> {
     /// and make `upgrade()` disagree with [`ActorRef::is_alive`].
     #[inline]
     pub fn upgrade(&self) -> Option<ActorRef<T>> {
-        // Try to upgrade the two primary channel senders (mailbox, terminate).
-        // The priority and idle-subscribe channels, when present, are best-effort.
-        let sender = self.sender.upgrade()?;
-        let terminate_sender = self.terminate_sender.upgrade()?;
+        // Fails once no strong `ActorRef` (and no unprocessed envelope) holds
+        // the shared sender set.
+        let inner = self.inner.upgrade()?;
         // Strong refs lingering after the runtime loop exited keep the
-        // refcounts positive, but the closed receivers reveal the actor is
+        // refcount positive, but the closed receivers reveal the actor is
         // gone for good.
-        if sender.is_closed() || terminate_sender.is_closed() {
+        if inner.sender.is_closed() || inner.terminate_sender.is_closed() {
             return None;
         }
-        let priority_sender = self.priority_sender.as_ref().and_then(|s| s.upgrade());
-        let idle_subscribe_sender = self
-            .idle_subscribe_sender
-            .as_ref()
-            .and_then(|s| s.upgrade());
-
-        Some(ActorRef {
-            id: self.id,
-            sender,
-            priority_sender,
-            terminate_sender,
-            idle_subscribe_sender,
-            #[cfg(feature = "metrics")]
-            metrics: self.metrics.clone(),
-        })
+        Some(ActorRef::from_inner(inner))
     }
 
     /// Returns the unique ID of the actor this weak reference points to.
@@ -2455,10 +2522,11 @@ impl<T: Actor> ActorWeak<T> {
     /// Checks if the actor might still be alive.
     ///
     /// Performs the same check as [`upgrade`](ActorWeak::upgrade). Returns
-    /// `false` once every strong reference has been dropped, or once the actor's
-    /// runtime loop has exited and closed its channels (graceful stop, kill, or
-    /// a lifecycle failure) — the latter catches fully stopped actors whose
-    /// strong [`ActorRef`] clones still linger in registries, matching
+    /// `false` once every strong reference has been dropped (including the ones
+    /// the runtime holds, see `upgrade`), or once the actor's runtime loop has
+    /// exited and closed its channels (graceful stop, kill, or a lifecycle
+    /// failure) — the latter catches fully stopped actors whose strong
+    /// [`ActorRef`] clones still linger in registries, matching
     /// [`ActorRef::is_alive`]. As with `upgrade`, `false` does not mean the
     /// actor value has been dropped (`on_stop` can still be running), and
     /// `true` does not mean a message will be processed (after
@@ -2472,15 +2540,13 @@ impl<T: Actor> ActorWeak<T> {
     /// lifecycle failure. To confirm processing, use `ask` and check the reply.
     #[inline]
     pub fn is_alive(&self) -> bool {
-        // Mirror the exact check `upgrade()` performs (primary senders
-        // upgradable + receivers not closed) so the two calls cannot
-        // disagree. The priority and idle-subscribe channels are secondary
-        // and intentionally not consulted.
-        match (self.sender.upgrade(), self.terminate_sender.upgrade()) {
-            (Some(sender), Some(terminate_sender)) => {
-                !sender.is_closed() && !terminate_sender.is_closed()
-            }
-            _ => false,
+        // Mirror the exact check `upgrade()` performs (sender set still
+        // strongly held + mailbox and terminate receivers not closed) so the
+        // two calls cannot disagree. As in `ActorRef::is_alive`, the priority
+        // and idle-subscribe channels are not consulted.
+        match self.inner.upgrade() {
+            Some(inner) => !inner.sender.is_closed() && !inner.terminate_sender.is_closed(),
+            None => false,
         }
     }
 
@@ -2501,22 +2567,73 @@ impl<T: Actor> Clone for ActorWeak<T> {
     fn clone(&self) -> Self {
         ActorWeak {
             id: self.id,
-            sender: self.sender.clone(),
-            priority_sender: self.priority_sender.clone(),
-            terminate_sender: self.terminate_sender.clone(),
-            idle_subscribe_sender: self.idle_subscribe_sender.clone(),
+            inner: Weak::clone(&self.inner),
             #[cfg(feature = "metrics")]
             metrics: self.metrics.clone(),
+            _actor: PhantomData,
         }
     }
 }
+
+/// `ActorRef<T>` and `ActorWeak<T>` are invariant in `T` (see the `_actor`
+/// field of [`ActorRef`]). Doctests only: each block compiles if the marker of
+/// the type it names becomes covariant, and is otherwise rejected with E0308.
+///
+/// ```compile_fail,E0308
+/// use rsactor::{Actor, ActorRef};
+/// #[derive(Actor)]
+/// struct H<F: Send + 'static>(F);
+/// fn coerce(r: ActorRef<H<for<'a> fn(&'a str)>>) -> ActorRef<H<fn(&'static str)>> { r }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0308
+/// use rsactor::{Actor, ActorWeak};
+/// #[derive(Actor)]
+/// struct H<F: Send + 'static>(F);
+/// fn coerce(w: ActorWeak<H<for<'a> fn(&'a str)>>) -> ActorWeak<H<fn(&'static str)>> { w }
+/// # fn main() {}
+/// ```
+#[cfg(doctest)]
+struct ReferenceVarianceDoctests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dead_letter::dead_letter_count;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+
+    /// `Send`, but neither `Sync` nor `RefUnwindSafe`.
+    struct NotSync(#[allow(dead_code)] std::cell::Cell<u8>);
+
+    impl Actor for NotSync {
+        type Args = ();
+        type Error = std::convert::Infallible;
+        type IdleEvent = ();
+
+        async fn on_start(_: (), _: &ActorRef<Self>) -> std::result::Result<Self, Self::Error> {
+            Ok(NotSync(std::cell::Cell::new(0)))
+        }
+    }
+
+    // The reference types name the actor type only in a `PhantomData`. These
+    // are the auto traits they had while the channel senders were their own
+    // fields; an actor type that lacks some of them must not take them away.
+    // `ActorRef` being one pointer is what keeps a clone to a single
+    // reference-count increment.
+    #[test]
+    fn references_keep_auto_traits_and_actor_ref_is_one_pointer() {
+        fn assert_auto_traits<
+            R: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+        >() {
+        }
+        assert_auto_traits::<ActorRef<NotSync>>();
+        assert_auto_traits::<ActorWeak<NotSync>>();
+        assert_eq!(
+            std::mem::size_of::<ActorRef<NotSync>>(),
+            std::mem::size_of::<usize>()
+        );
+    }
 
     // One test, so the three cases do not race each other on the
     // process-global dead-letter counter. No other unit test in this crate

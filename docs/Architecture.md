@@ -25,7 +25,7 @@ This section describes the sequence of events when a user defines an actor and s
 3.  The `spawn()` function:
     a.  Generates a unique ID for the actor using atomic operations.
     b.  Creates two Tokio MPSC channels: one for regular messages (the mailbox) and another dedicated channel for termination signals. The termination channel has a small buffer (e.g., 1) to ensure kill signals can be delivered even if the main mailbox is full.
-    c.  Instantiates an `ActorRef<T>` containing the actor's ID and the sender ends of both channels.
+    c.  Instantiates an `ActorRef<T>`: one reference-counted allocation holding the actor's ID and the sender ends of the channels. Every clone of the `ActorRef` shares that allocation, and an `ActorWeak<T>` holds a weak pointer to it. The channels carry no actor type, so the channel code is compiled once for all actor types; `T` exists only at the type level.
     d.  Calls `tokio::spawn` to run the `run_actor_lifecycle` function in a new asynchronous task, passing the actor arguments, `ActorRef`, and receiver ends of both channels.
     e.  Returns the `ActorRef<T>` and a `tokio::task::JoinHandle<ActorResult<A>>` to the user. The `JoinHandle` can be used to await the actor's termination and retrieve the `ActorResult`.
 4.  Inside the spawned Tokio task, `run_actor_lifecycle` begins execution:
@@ -46,7 +46,7 @@ This section explains how messages are sent to an actor using `ActorRef::tell` (
 *   **`ActorRef<T>`:** Used by the client to send messages with compile-time type safety.
 *   **`MailboxMessage::Envelope`:** Wraps the user's message and an optional `oneshot::Sender` for replies (used by `ask`).
 *   **Mailbox Channel (`mpsc::channel`):** The primary channel for delivering messages to the actor.
-*   **`MessageHandler` trait (via `#[message_handlers]` macro):** Dynamically dispatches the type-erased message to the actor's specific `Message<M>::handle` method.
+*   **Type-erased payload (internal):** `ActorRef<T>` boxes each message together with its actor and message types, so the mailbox itself is not generic. The box dispatches to the actor's `Message<M>::handle` method through dynamic dispatch.
 *   **`Message<M>::handle()`:** The user-defined method that processes the message.
 *   **`oneshot::channel`:** Used by `ask` to receive a reply from the actor.
 
@@ -60,7 +60,7 @@ This section explains how messages are sent to an actor using `ActorRef::tell` (
     b.  `ActorRef::tell` wraps the `message` into a `MailboxMessage::Envelope` with the `reply_channel` field set to `None`.
     c.  The envelope is sent asynchronously to the actor's mailbox via the `mpsc::Sender` held by the `ActorRef`.
     d.  The actor's message loop, in its `tokio::select!` construct, receives the `MailboxMessage::Envelope` from its `mpsc::Receiver`.
-    e.  The message loop uses the `MessageHandler` trait (implemented for the actor by the `#[message_handlers]` macro) to downcast the type-erased message payload and call the appropriate `Message<M>::handle` method on the actor instance.
+    e.  The message loop hands the actor instance to the type-erased payload, which checks that the instance has the actor type the payload was created for (a `TypeId` comparison) and calls the matching `Message<M>::handle` method. The check cannot fail for a message sent through an `ActorRef<T>`, because a payload reaches only the mailbox of the `ActorRef<T>` that created it.
     f.  The actor processes the message. Since it was a `tell`, no reply is sent back through a dedicated channel.
 
 2.  **`ask(message)` (Request-Reply):**
@@ -126,7 +126,7 @@ rsActor implements a comprehensive type safety system through compile-time guara
 
 **Key Components:**
 *   **`ActorRef<T>`:** The primary reference type providing compile-time type safety.
-*   **`MessageHandler` trait:** Implemented by the `#[message_handlers]` macro, enables efficient message dispatch.
+*   **`#[message_handlers]` macro:** Generates the `Message<M>` implementations from `#[handler]` methods.
 *   **`Message<M>` trait:** Defines the handler method for a specific message type along with its reply type.
 
 **Diagram:**
@@ -138,14 +138,14 @@ rsActor implements a comprehensive type safety system through compile-time guara
     a.  An `ActorRef<T>` can only send messages that the actor type `T` explicitly implements handlers for.
     b.  The Rust compiler enforces that message types match what the actor can handle.
     c.  Reply types from messages are also statically checked, ensuring type consistency across the entire message-passing chain.
-    d.  This approach prevents message-related errors at compile time with zero runtime overhead.
+    d.  This approach rejects a message the actor does not handle at compile time; no send can fail at runtime because of a message type.
 
-2.  **Zero-Cost Abstractions:**
-    a.  No runtime type checking is required since types are verified at compile time.
-    b.  Direct method dispatch without boxing or dynamic dispatch overhead.
-    c.  The `#[message_handlers]` macro generates efficient code with no runtime penalties.
+2.  **Runtime Cost of a Message:**
+    a.  Each message is boxed when it is sent, and the handler's future is boxed when the actor runs it. `ask` additionally allocates a `oneshot` channel and boxes the reply.
+    b.  The actor starts the handler through one virtual call and polls the boxed future through dynamic dispatch. One `TypeId` comparison on the actor type precedes the handler and, for `ask`, one on the reply type follows it. These comparisons are internal invariants; a failure indicates a bug in rsactor, not in user code.
+    c.  The channel code, the drop code of references and mailbox envelopes, and the shared body of `tell` and `ask` are not generic over the actor type. This reduces the code generated per actor type and per message type, at the cost of the actor type check in (b). The boxed payload (its handler call and its drop code) and the `*_with_timeout`, priority and `blocking_*` methods are still instantiated per actor and message type, and the actor's lifecycle task per actor type.
 
-This approach provides complete type safety with maximum performance, ensuring that message-related errors are caught during compilation rather than at runtime.
+Message type errors are therefore caught during compilation rather than at runtime, and user code cannot make the type checks that remain at runtime fail. Delivery errors such as `Error::Send`, `Error::Receive` and `Error::Timeout` are still reported at runtime.
 
 ## 5. Actor Lifecycle Management
 
