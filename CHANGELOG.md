@@ -204,13 +204,15 @@ documentation and tests, so read each entry. Upgrade steps are in
 
   | profile | before | after |
   |---|---|---|
-  | `release` + `strip = true` | 4.12 MB | 1.98 MB |
-  | + `lto = "fat"`, `codegen-units = 1` | 1.55 MB | 1.10 MB |
+  | `release` + `strip = true` | 4.12 MB | 2.00 MB |
+  | + `lto = "fat"`, `codegen-units = 1` | 1.55 MB | 1.13 MB |
 
   Consequences:
   - `ActorRef<T>` is one pointer (was 56 bytes on 64-bit targets) and a clone
-    is one reference-count increment. In the same measurement `tell` went from
-    107 ns to 87 ns and `ask` from 279 ns to 264 ns on a current-thread runtime.
+    is one reference-count increment. On an Apple M4 with a current-thread
+    runtime, `tell` went from 108 ns to 92 ns and `ask` from 286 ns to 271 ns.
+    These figures and the sizes above include the check that every send now
+    makes against a racing shutdown (see Fixed).
   - Each handled message adds one `TypeId` comparison on the actor type, and
     `subscribe_idle` adds one heap allocation per call. Neither is reachable
     as an error from user code.
