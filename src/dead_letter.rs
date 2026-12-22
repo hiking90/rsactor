@@ -227,9 +227,10 @@ impl std::fmt::Display for DeadLetterReason {
 ///   because the deadline is a parameter of the same API, not a different one.
 ///
 ///   **Receiver-side [`DeadLetterReason::DiscardedAtShutdown`] records are the
-///   exception.** The shutdown drain runs after the sender is long gone and
-///   sees only which mailbox the envelope sat in and whether it carried a reply
-///   channel, so it can only report [`Operation::Tell`](crate::Operation::Tell) /
+///   exception.** They are made from the queued envelope alone, by the shutdown
+///   drain or by a send that came too late for it. The envelope shows only which
+///   mailbox it sat in and whether it carried a reply channel, so the record can
+///   only name [`Operation::Tell`](crate::Operation::Tell) /
 ///   [`Operation::Ask`](crate::Operation::Ask) for the regular mailbox and
 ///   [`Operation::TellPriority`](crate::Operation::TellPriority) /
 ///   [`Operation::AskPriority`](crate::Operation::AskPriority) for the priority

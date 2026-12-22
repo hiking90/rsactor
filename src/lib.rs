@@ -470,12 +470,12 @@ pub(crate) trait PayloadHandler: Send {
     /// method and written to that reference's own channel, whose only
     /// receiver is the runtime loop of an actor of type `A`, so the types
     /// match for every envelope the loop receives.
-    fn handle_message<'a>(
+    fn handle_message(
         self: Box<Self>,
-        actor: &'a mut (dyn std::any::Any + Send),
+        actor: &mut (dyn std::any::Any + Send),
         actor_ref: Arc<ActorRefInner>,
         reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
-    ) -> BoxFuture<'a, ()>;
+    ) -> BoxFuture<'_, ()>;
 
     /// Type name of the erased message, for diagnostics (dead-letter records
     /// emitted by the shutdown drain, where only the boxed handler remains).
@@ -531,13 +531,32 @@ where
     })
 }
 
-/// Panics for a payload that reached an actor of another type. See
-/// `PayloadHandler::handle_message`. Out of line and non-generic so the
-/// panic code is not repeated in every handler instantiation.
+/// Panics for an item from an actor's queue that was boxed for an actor of
+/// another type. See `PayloadHandler::handle_message` and
+/// [`unerase_idle_stream`](crate::actor::unerase_idle_stream).
+///
+/// Out of line and non-generic, like [`reply_not_delivered`], so the code is
+/// not repeated in every instantiation of the caller.
 #[cold]
 #[inline(never)]
-fn payload_actor_type_mismatch(message_type: &'static str) -> ! {
-    panic!("rsactor internal error: a {message_type} payload was delivered to an actor of a type other than the one it was sent to");
+pub(crate) fn actor_type_mismatch(item: &'static str) -> ! {
+    panic!("rsactor internal error: {item} was delivered to an actor of a type other than the one it was sent to");
+}
+
+/// Logs a reply whose caller stopped waiting before the handler finished
+/// (`ask_with_timeout` elapsed, the caller's future was cancelled, a hedged
+/// request lost the race, ...). That is a normal, caller-driven outcome — not an
+/// actor fault — and the caller side already records a dead letter. So this logs
+/// at `debug`, never `error`, to keep routine timeouts/cancellations out of
+/// error-level monitoring.
+#[cold]
+#[inline(never)]
+fn reply_not_delivered(actor: Identity, message_type: &'static str) {
+    tracing::debug!(
+        actor = %actor,
+        message_type = %message_type,
+        "Reply not delivered - receiver no longer waiting"
+    );
 }
 
 impl<A, T> PayloadHandler for Payload<A, T>
@@ -545,14 +564,14 @@ where
     A: Actor + Message<T>,
     T: Send + 'static,
 {
-    fn handle_message<'a>(
+    fn handle_message(
         self: Box<Self>,
-        actor: &'a mut (dyn std::any::Any + Send),
+        actor: &mut (dyn std::any::Any + Send),
         actor_ref: Arc<ActorRefInner>,
         reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'_, ()> {
         let Some(actor) = actor.downcast_mut::<A>() else {
-            payload_actor_type_mismatch(std::any::type_name::<T>())
+            actor_type_mismatch(std::any::type_name::<T>())
         };
         // `actor_ref` came out of an envelope delivered to an actor of type
         // `A` (checked just above), so it is that actor's sender set.
@@ -561,22 +580,11 @@ where
             let result = Message::handle(actor, self.msg, &actor_ref).await;
             if let Some(channel) = reply_channel {
                 // `oneshot::Sender::send` fails only when the receiver has been
-                // dropped, i.e. the caller stopped waiting for the reply before
-                // the handler finished (`ask_with_timeout` elapsed, the caller's
-                // future was cancelled, a hedged request lost the race, ...). That
-                // is a normal, caller-driven outcome — not an actor fault — and the
-                // caller side already records a dead letter. So this logs at
-                // `debug`, never `error`, to keep routine timeouts/cancellations
-                // out of error-level monitoring. The success arm is deliberately
-                // silent: every delivered reply paying a tracing event would
-                // contradict the hot-path zero-overhead goal and carries no
-                // diagnostic value.
+                // dropped. The success arm is deliberately silent: every
+                // delivered reply paying a tracing event would contradict the
+                // hot-path zero-overhead goal and carries no diagnostic value.
                 if channel.send(Box::new(result)).is_err() {
-                    tracing::debug!(
-                        actor = %actor_ref.identity(),
-                        message_type = %std::any::type_name::<T>(),
-                        "Reply not delivered - receiver no longer waiting"
-                    );
+                    reply_not_delivered(actor_ref.identity(), std::any::type_name::<T>());
                 }
             } else {
                 <A as Message<T>>::on_tell_result(&result, &actor_ref);

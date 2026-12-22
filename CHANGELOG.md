@@ -193,19 +193,20 @@ documentation and tests, so read each entry. Upgrade steps are in
   longer generic over the actor type.** The channels were
   `mpsc::Sender<MailboxMessage<T>>`, so tokio's channel code and the drop code
   of every reference were compiled once per actor type, and the body of `tell`
-  and `ask` once per actor and message type. The channel code, the drop code of
-  references and mailbox envelopes, and the shared body of `tell` and `ask` are
-  now compiled once per binary; the boxed message (its handler call and its drop
-  code) and the `*_with_timeout`, priority and `blocking_*` methods are still
-  instantiated per actor and message type. `T` remains on `ActorRef<T>` and
+  and `ask` once per actor and message type. The channel code and the drop code
+  of references and mailbox envelopes no longer depend on the actor type, and
+  the shared body of `tell` and `ask` is now compiled at most once per codegen
+  unit that uses it; the boxed message (its handler call and its drop code) and
+  the `*_with_timeout`, priority and `blocking_*` methods are still instantiated
+  per actor and message type. `T` remains on `ActorRef<T>` and
   `ActorWeak<T>` as a type-level marker, and the public API is unchanged apart
   from the removal listed under BREAKING CHANGES. Measured on a program with 20
   actor types and 100 message types (macOS arm64, rustc 1.99):
 
   | profile | before | after |
   |---|---|---|
-  | `release` + `strip = true` | 4.12 MB | 2.00 MB |
-  | + `lto = "fat"`, `codegen-units = 1` | 1.55 MB | 1.13 MB |
+  | `release` + `strip = true` | 4.12 MB | 1.90 MB |
+  | + `lto = "fat"`, `codegen-units = 1` | 1.55 MB | 1.08 MB |
 
   Consequences:
   - `ActorRef<T>` is one pointer (was 56 bytes on 64-bit targets) and a clone
@@ -288,6 +289,15 @@ documentation and tests, so read each entry. Upgrade steps are in
   call now discards such a message itself: a `tell` returns `Ok` and records a
   `DiscardedAtShutdown` dead letter, like any message accepted but not
   processed, and an `ask` returns `Error::Receive` and records `ReplyDropped`.
+- **`kill()` could go unnoticed while other threads kept calling
+  `subscribe_idle`.** After `on_start`, and before its message loop, the actor
+  installed queued streams until the idle-subscribe queue was empty.
+  Subscribers that refilled the queue as fast as it was emptied kept the actor
+  in that step, where it neither looked for `kill()` nor yielded to the runtime,
+  so other tasks on the same worker thread waited too. The streams are now
+  installed by the message loop, which looks for `kill()` before each one.
+  Streams subscribed during `on_start` are still installed before the first
+  regular message and the first idle event. Present since 0.16.0.
 - **`#[derive(Actor)]` tripped `clippy::unused_async_trait_impl`** (pedantic,
   added in Rust 1.98) in every crate that derives with pedantic lints on. The
   generated `on_start` was an `async fn` with nothing to await, and the warning

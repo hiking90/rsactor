@@ -164,6 +164,8 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-shutdown-race-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-shutdown-race-cargo-
 
       - name: Race send paths against shutdown
         run: cargo test --release --test shutdown_race_tests -- --nocapture

@@ -16,7 +16,11 @@
 //! [`shut_down`] closes and drains them, stores them in [`Mailbox::retired`]
 //! and drains them once more. Every push, in turn, looks right afterwards
 //! whether its queue is closed, and if so drains the retired receivers itself.
-//! An envelope cannot escape both:
+//! A drain drops the receiver of a queue that no push can reach any more
+//! ([`pop_closed`]), so usually there is nothing to hand over.
+//!
+//! An envelope pushed with a permit that was outstanding at the first drain
+//! cannot escape both:
 //!
 //! - The sender sees an open queue. The two `SeqCst` fences (one between the
 //!   close and the first drain, one between the push and the look) then
@@ -35,7 +39,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{fence, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::{SendError, TrySendError};
+use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
 use tracing::debug;
 
 /// Creates the queues of one actor. `priority` and `idle_subscribe` give the
@@ -56,7 +60,7 @@ pub(crate) fn channels(
             retired: Mutex::new(None),
         },
         MailboxReceivers {
-            regular: regular_rx,
+            regular: Some(regular_rx),
             priority: priority_rx,
             idle_subscribe: idle_subscribe_rx,
         },
@@ -206,8 +210,13 @@ impl<M> fmt::Debug for Lane<'_, M> {
 
 /// The receiving side of an actor's queues, owned by the actor task while it
 /// runs.
+///
+/// A receiver is `None` if its queue was not enabled at spawn, or once a drain
+/// has dropped it ([`pop_closed`]). `regular` is always `Some` while the actor
+/// runs.
+#[derive(Default)]
 pub(crate) struct MailboxReceivers {
-    pub(crate) regular: mpsc::Receiver<MailboxMessage>,
+    pub(crate) regular: Option<mpsc::Receiver<MailboxMessage>>,
     pub(crate) priority: Option<mpsc::Receiver<MailboxMessage>>,
     pub(crate) idle_subscribe: Option<mpsc::Receiver<ErasedIdleStream>>,
 }
@@ -216,7 +225,9 @@ impl MailboxReceivers {
     /// Closes every queue and discards what is in them. Also returns how many
     /// idle subscriptions were among it.
     fn close_and_drain(&mut self) -> (std::thread::Result<()>, usize) {
-        self.regular.close();
+        if let Some(rx) = self.regular.as_mut() {
+            rx.close();
+        }
         if let Some(rx) = self.priority.as_mut() {
             rx.close();
         }
@@ -238,42 +249,47 @@ impl MailboxReceivers {
         (result, idle_subscriptions)
     }
 
-    /// Takes the next queued item, `None` if every queue is empty.
-    ///
-    /// Uses `try_recv`, not `recv().await`: this runs after the actor's loop has
-    /// exited, only needs what is buffered, and must not wait for a sender that
-    /// holds a permit but has not pushed (that sender discards its own message,
-    /// see [`Lane::after_push`]). `try_recv` still blocks while another thread
-    /// is in the middle of a push it has begun.
+    /// Takes the next item of the closed queues, `None` if all are empty.
     fn pop(&mut self) -> Option<Queued> {
-        if let Ok(message) = self.regular.try_recv() {
-            return Some(Queued::Message {
-                message,
-                tell: Operation::Tell,
-                ask: Operation::Ask,
-            });
+        if let Some(message) = pop_closed(&mut self.regular) {
+            return Some(Queued::Regular(message));
         }
-        if let Some(message) = self.priority.as_mut().and_then(|rx| rx.try_recv().ok()) {
-            return Some(Queued::Message {
-                message,
-                tell: Operation::TellPriority,
-                ask: Operation::AskPriority,
-            });
+        if let Some(message) = pop_closed(&mut self.priority) {
+            return Some(Queued::Priority(message));
         }
-        let stream = self.idle_subscribe.as_mut()?.try_recv().ok()?;
-        Some(Queued::IdleSubscription(stream))
+        pop_closed(&mut self.idle_subscribe).map(Queued::IdleSubscription)
+    }
+}
+
+/// Takes the next item of a closed queue.
+///
+/// Uses `try_recv`, not `recv().await`: this runs after the actor's loop has
+/// exited, only needs what is buffered, and must not wait for a sender that
+/// holds a permit but has not pushed (that sender discards its own message,
+/// see [`Lane::after_push`]). `try_recv` still blocks while another thread
+/// is in the middle of a push it has begun.
+///
+/// Drops the receiver once the queue is empty and no permit is outstanding: a
+/// closed queue grants no new permits, so nothing can be pushed any more. The
+/// receiver must not stay in [`Mailbox::retired`] then, because the actor's
+/// waker is still registered with it, and that keeps the memory of the finished
+/// task allocated until the last reference to the actor is dropped. A receiver
+/// kept for an outstanding permit loses the waker when that permit is used.
+fn pop_closed<M>(queue: &mut Option<mpsc::Receiver<M>>) -> Option<M> {
+    match queue.as_mut()?.try_recv() {
+        Ok(item) => Some(item),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => {
+            *queue = None;
+            None
+        }
     }
 }
 
 /// An item that was accepted into a queue but will never be processed.
 enum Queued {
-    Message {
-        message: MailboxMessage,
-        /// The operation to record for an envelope without a reply channel.
-        tell: Operation,
-        /// The operation to record for an envelope with a reply channel.
-        ask: Operation,
-    },
+    Regular(MailboxMessage),
+    Priority(MailboxMessage),
     IdleSubscription(#[allow(dead_code)] ErasedIdleStream),
 }
 
@@ -298,8 +314,10 @@ impl Queued {
     ///   cancellation leaves only this receiver-side record.
     /// - A stop signal and an idle subscription are not messages; no record.
     fn discard(self) {
-        let Queued::Message { message, tell, ask } = self else {
-            return;
+        let (message, tell, ask) = match self {
+            Queued::Regular(message) => (message, Operation::Tell, Operation::Ask),
+            Queued::Priority(message) => (message, Operation::TellPriority, Operation::AskPriority),
+            Queued::IdleSubscription(_) => return,
         };
         let MailboxMessage::Envelope {
             payload,
@@ -385,6 +403,7 @@ mod tests {
     use crate::{Actor, ActorRef, ControlSignal, Message, SpawnOptions};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
     use tokio::sync::oneshot;
 
     struct Target;
@@ -636,5 +655,48 @@ mod tests {
 
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(lock_was_free.load(Ordering::SeqCst));
+    }
+
+    // The waker of a tokio task keeps the task's memory allocated, and references
+    // to a stopped actor can live on for long.
+    #[test]
+    fn references_to_a_stopped_actor_do_not_hold_its_waker() {
+        struct TaskWaker {
+            woken: AtomicUsize,
+        }
+        impl Wake for TaskWaker {
+            fn wake(self: Arc<Self>) {
+                self.woken.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (actor, mut receivers, _terminate_rx) = unspawned();
+        let task = Arc::new(TaskWaker {
+            woken: AtomicUsize::new(0),
+        });
+        let wakers_held = || Arc::strong_count(&task) - 1;
+        {
+            let waker = Waker::from(Arc::clone(&task));
+            let mut cx = Context::from_waker(&waker);
+            let regular = receivers.regular.as_mut().unwrap();
+            assert!(regular.poll_recv(&mut cx).is_pending());
+            let priority = receivers.priority.as_mut().unwrap();
+            assert!(priority.poll_recv(&mut cx).is_pending());
+        }
+        assert_eq!(wakers_held(), 2);
+
+        // Only the receiver that a late push can still reach is kept.
+        let priority_lane = actor.mailbox.priority().unwrap();
+        let permit = priority_lane.sender.try_reserve().unwrap();
+        shut_down(actor.id, receivers, Some(&actor.mailbox));
+        assert_eq!(wakers_held(), 1);
+        assert_eq!(task.woken.load(Ordering::SeqCst), 0);
+
+        permit.send(tell(&actor, Msg::new(&drops)));
+        assert_eq!(task.woken.load(Ordering::SeqCst), 1);
+        priority_lane.after_push();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(wakers_held(), 0);
     }
 }

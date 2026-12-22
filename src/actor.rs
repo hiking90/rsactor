@@ -25,15 +25,8 @@ pub(crate) type IdleEventStream<T> = BoxStream<'static, <T as Actor>::IdleEvent>
 pub(crate) fn unerase_idle_stream<T: Actor>(stream: crate::ErasedIdleStream) -> IdleEventStream<T> {
     match stream.downcast::<IdleEventStream<T>>() {
         Ok(stream) => *stream,
-        Err(_) => idle_stream_type_mismatch(),
+        Err(_) => crate::actor_type_mismatch("an idle-event stream"),
     }
-}
-
-/// Out of line and non-generic so the panic code is not repeated per actor type.
-#[cold]
-#[inline(never)]
-fn idle_stream_type_mismatch() -> ! {
-    panic!("rsactor internal error: an idle-subscribe channel carried a stream of another actor's event type");
 }
 
 /// Upper bound on how long the graceful-stop priority drain waits for one more
@@ -75,8 +68,7 @@ const PRIORITY_DRAIN_QUIET_PERIOD: std::time::Duration = std::time::Duration::fr
 /// thread and location, not the actor, and does not go through `tracing`.
 pub(crate) struct LifecycleChannels {
     actor_id: crate::Identity,
-    /// `None` only once `Drop` has taken them.
-    receivers: Option<MailboxReceivers>,
+    receivers: MailboxReceivers,
     terminate_receiver: mpsc::Receiver<ControlSignal>,
     /// Where the drain leaves the receivers for late senders. Weak, so that the
     /// actor's own task does not keep the actor from stopping by ref-drop.
@@ -94,7 +86,7 @@ impl LifecycleChannels {
         GUARDS_BUILT.with(|n| n.set(n.get() + 1));
         LifecycleChannels {
             actor_id,
-            receivers: Some(receivers),
+            receivers,
             terminate_receiver,
             actor,
         }
@@ -114,9 +106,7 @@ impl Drop for LifecycleChannels {
         // observers; the drain then records dead letters for everything that
         // was accepted but never processed.
         self.terminate_receiver.close();
-        let Some(receivers) = self.receivers.take() else {
-            return;
-        };
+        let receivers = std::mem::take(&mut self.receivers);
         let actor = self.actor.upgrade();
         let mailbox = actor.as_ref().map(|actor| &actor.mailbox);
         let drain = std::panic::AssertUnwindSafe(|| {
@@ -772,12 +762,6 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
     actor_ref: ActorRef<T>,
     mut chans: LifecycleChannels,
 ) -> ActorResult<T> {
-    // The subscribe channel is `None` when the actor was spawned without
-    // `SpawnOptions::with_idle()` — its select arm then resolves to `pending()`
-    // and costs nothing. When present, it mirrors the priority-channel
-    // close-detection pattern: once all strong senders drop and `recv()`
-    // returns None, it is replaced with `None` so the arm becomes pending and
-    // does not busy-loop. Normal shutdown still propagates via the mailbox arm.
     let actor_id = actor_ref.identity();
 
     // The receivers live inside the drop guard `chans`, so the shutdown
@@ -824,13 +808,17 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
 
     let mut killed = false;
 
-    let receivers = chans
-        .receivers
+    let MailboxReceivers {
+        regular,
+        priority,
+        idle_subscribe,
+    } = &mut chans.receivers;
+    let regular = regular
         .as_mut()
-        .expect("only the guard's own Drop takes the receivers");
+        .expect("only the shutdown drain removes the regular queue");
 
     // Aggregates every stream registered via `ActorRef::subscribe_idle`. New
-    // streams arrive on `receivers.idle_subscribe`; completed streams are removed
+    // streams arrive on `idle_subscribe`; completed streams are removed
     // automatically by `SelectAll`. The branch below carries an
     // `if !idle_streams.is_empty()` guard as an optimization: without it,
     // `SelectAll::next()` on an empty set resolves to `Poll::Ready(None)`
@@ -839,20 +827,20 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
     // loop iteration (not a busy-loop). The guard skips even that poll.
     let mut idle_streams: SelectAll<IdleEventStream<T>> = SelectAll::new();
 
-    // Drain any subscriptions queued during `on_start`. The subscribe arm in
-    // the main loop would install them one per select! iteration; doing this
-    // synchronously up front means the very first iteration can already
-    // service idle events and avoids N round-trips through the select! when
-    // `on_start` calls `subscribe_idle` N times.
-    if let Some(rx) = receivers.idle_subscribe.as_mut() {
-        while let Ok(stream) = rx.try_recv() {
-            idle_streams.push(unerase_idle_stream::<T>(stream));
-        }
-    }
-
     // Main actor processing loop. The `tokio::select!` is `biased` with this
     // priority order: termination signals → priority mailbox → new idle
     // subscriptions → regular mailbox → idle events.
+    //
+    // Streams subscribed during `on_start` are therefore installed before the
+    // first regular message and the first idle event. Draining them in a loop
+    // of their own up here would postpone `kill()` for as long as other threads
+    // keep subscribing, and would not yield to the runtime meanwhile.
+    //
+    // The priority and idle-subscribe arms receive `None` when the queue was not
+    // enabled at spawn, or when the last strong reference is being dropped. The
+    // pattern then does not match and `select!` skips the arm for the rest of
+    // the call. In the second case the regular queue loses its sender in the same
+    // drop, and its arm ends the loop.
     loop {
         tokio::select! {
             // Handle termination signals with highest priority using biased selection
@@ -879,8 +867,9 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                 // subscribe channel now so concurrent subscribe_idle calls fail
                 // fast with Error::Send instead of returning Ok for a stream
                 // that would be silently discarded. (A call racing this close
-                // can still slip through; the shutdown drain logs those.)
-                if let Some(rx) = receivers.idle_subscribe.as_mut() {
+                // can still slip through; its stream is discarded, see
+                // `crate::mailbox`.)
+                if let Some(rx) = idle_subscribe.as_mut() {
                     rx.close();
                 }
 
@@ -904,16 +893,9 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
             }
 
             // Process priority messages with higher priority than the regular mailbox.
-            // When the priority channel is disabled (`None`), this branch becomes a
-            // never-ready future and is effectively skipped on every iteration.
-            maybe_priority = async {
-                match receivers.priority.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending::<Option<MailboxMessage>>().await,
-                }
-            } => {
-                match maybe_priority {
-                    Some(MailboxMessage::Envelope { payload, reply_channel, actor_ref, ask_edge: _ask_edge }) => {
+            Some(message) = async { priority.as_mut()?.recv().await } => {
+                match message {
+                    MailboxMessage::Envelope { payload, reply_channel, actor_ref, ask_edge: _ask_edge } => {
                         process_envelope!(
                             actor_id = actor_id,
                             actor = actor,
@@ -928,7 +910,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                         // after the reply was sent — removing the wait-for edge
                         // before the next message is processed.
                     }
-                    Some(MailboxMessage::StopGracefully(_)) => {
+                    MailboxMessage::StopGracefully(_) => {
                         // Invariant: stop() only writes to the regular mailbox, never the
                         // priority channel. Hitting this arm would mean a future change
                         // started routing StopGracefully through priority too — flag it
@@ -939,15 +921,6 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                              priority channel must only carry Envelope variants"
                         );
                     }
-                    None => {
-                        // All strong priority senders were dropped. A closed receiver
-                        // returns Ready(None) on every poll, which would busy-loop the
-                        // priority branch forever. Disable the branch by clearing the
-                        // receiver — subsequent iterations hit the `None` arm of the
-                        // async block above and resolve to `pending()`. The actor stays
-                        // alive on the regular mailbox until normal termination.
-                        receivers.priority = None;
-                    }
                 }
             }
 
@@ -956,29 +929,14 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
             // loop runs the first time) or from a message handler that just
             // completed. Polling this branch ahead of the regular mailbox
             // ensures freshly-added streams are active before the next message
-            // is processed. When the channel closes (all `ActorRef`/`ActorWeak`
-            // strong senders dropped) we set the option to None so the branch
-            // becomes pending — graceful termination then propagates via the
-            // mailbox arm below.
-            maybe_subscription = async {
-                match receivers.idle_subscribe.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending::<Option<crate::ErasedIdleStream>>().await,
-                }
-            } => {
-                match maybe_subscription {
-                    Some(stream) => {
-                        idle_streams.push(unerase_idle_stream::<T>(stream));
-                    }
-                    None => {
-                        receivers.idle_subscribe = None;
-                    }
-                }
+            // is processed.
+            Some(stream) = async { idle_subscribe.as_mut()?.recv().await } => {
+                idle_streams.push(unerase_idle_stream::<T>(stream));
             }
 
             // Process incoming messages from the actor's mailbox
             // Messages can be: regular message envelopes or graceful stop signals
-            maybe_message = receivers.regular.recv() => {
+            maybe_message = regular.recv() => {
                 match maybe_message {
                     Some(MailboxMessage::Envelope { payload, reply_channel, actor_ref, ask_edge: _ask_edge }) => {
                         process_envelope!(
@@ -1005,7 +963,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                         // the subscribe channel now so concurrent subscribe_idle
                         // calls fail fast with Error::Send instead of returning
                         // Ok for a stream that would be silently discarded.
-                        if let Some(rx) = receivers.idle_subscribe.as_mut() {
+                        if let Some(rx) = idle_subscribe.as_mut() {
                             rx.close();
                         }
 
@@ -1019,7 +977,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                         // is empty *and* every outstanding permit has been consumed. A
                         // `try_recv()` loop here would race with a permit holder, whose
                         // message would then be discarded instead of processed.
-                        if let Some(rx) = receivers.priority.as_mut() {
+                        if let Some(rx) = priority.as_mut() {
                             rx.close();
                             loop {
                                 // A bare `recv().await` here can park forever: a
@@ -1132,7 +1090,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                     // No further idle subscriptions will be installed: close the
                     // subscribe channel now so concurrent subscribe_idle calls
                     // fail fast instead of returning Ok for a discarded stream.
-                    if let Some(rx) = receivers.idle_subscribe.as_mut() {
+                    if let Some(rx) = idle_subscribe.as_mut() {
                         rx.close();
                     }
 
