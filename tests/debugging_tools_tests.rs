@@ -512,8 +512,10 @@ async fn test_dead_letter_timeout_while_stopping() {
         matches!(result, Err(rsactor::Error::Send { .. })),
         "expected Send error from the closed mailbox, got {result:?}"
     );
+    // The `RacePing` in the mailbox slot is one dead letter
+    // (`DiscardedAtShutdown`), the pending send is another.
     assert!(
-        rsactor::dead_letter_count() > initial,
+        rsactor::dead_letter_count() >= initial + 2,
         "Dead letter should be recorded when the pending send fails"
     );
 }

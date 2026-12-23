@@ -117,6 +117,20 @@ impl Actor for StartFailureActor {
     }
 }
 
+/// Fails `on_start` like [`StartFailureActor`], with a type name and a marker
+/// that only `span_records_do_not_masquerade_as_events` looks for.
+struct SpanCheckActor;
+
+impl Actor for SpanCheckActor {
+    type Args = ();
+    type Error = String;
+    type IdleEvent = ();
+
+    async fn on_start(_args: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Err("marker-span-check".to_string())
+    }
+}
+
 /// Accepts messages until stopped; used to provoke an `ActorStopped` dead
 /// letter, which the runtime reports with `tracing::warn!`.
 #[derive(rsactor::Actor)]
@@ -214,17 +228,36 @@ async fn dead_letter_reaches_log_logger() {
 /// and the `log` bridge emits an extra Trace record for each span lifecycle
 /// event. This test asserts the event records above are still distinguishable
 /// from that noise: span records carry the `tracing::span` target, rsactor's
-/// own events do not.
+/// own events do not. The one span with fields, `actor_lifecycle`, is logged
+/// under rsactor's target when it is created, at Debug level and without the
+/// error text.
 #[tokio::test]
 async fn span_records_do_not_masquerade_as_events() {
     init_capture();
 
-    let (_actor_ref, handle) = spawn::<StartFailureActor>(());
+    let (_actor_ref, handle) = spawn::<SpanCheckActor>(());
     let _ = handle.await;
 
-    let found = wait_for("marker-on-start-failed").await;
+    let found = wait_for("marker-span-check").await;
     assert!(
         found.iter().all(|r| r.target != "tracing::span"),
         "an event record must not be attributed to the span target: {found:?}"
     );
+    assert!(
+        found
+            .iter()
+            .all(|r| r.target.starts_with("rsactor") && r.level == log::Level::Error),
+        "only the Error event of rsactor may carry the error text: {found:?}"
+    );
+
+    // The span noise of this actor is in the buffer as well, so the assertions
+    // above had records to tell the event from.
+    #[cfg(feature = "tracing")]
+    {
+        let named = captured_with("SpanCheckActor");
+        assert!(
+            named.len() > found.len(),
+            "expected the `actor_lifecycle` span record of this actor: {named:?}"
+        );
+    }
 }
