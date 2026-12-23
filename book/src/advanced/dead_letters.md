@@ -46,7 +46,7 @@ The recording code is not on the path of a delivered message:
 | Dead letter, subscriber active | ~1-10 μs |
 | Dead letter, `log` feature, no `tracing` dispatcher ever set, a `log` logger installed | ~1-10 μs |
 
-The `record` function is marked `#[cold]`, which tells the compiler that the call is rare.
+The function that records a dead letter is marked `#[cold]`, which tells the compiler that the call is rare.
 
 ## Testing with `test-utils`
 

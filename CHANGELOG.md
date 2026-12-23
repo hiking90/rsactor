@@ -244,8 +244,9 @@ groups separately. This release needs Rust 1.85.
   yanked.
 - **`rsactor-derive` depends on `syn` 3** (was 2). The current releases of
   `tokio-macros`, `futures-macro` and `tracing-attributes` use `syn` 3 too, so a
-  newly resolved build no longer compiles `syn` 2 for rsActor. For the syntax
-  that `syn` 3 rejects, see BREAKING CHANGES.
+  newly resolved build no longer compiles `syn` 2 for rsActor. `syn` 3 needs
+  `proc-macro2` 1.0.91 and `quote` 1.0.35, so those requirements were raised as
+  well (were `1.0`). For the syntax that `syn` 3 rejects, see BREAKING CHANGES.
 - The published crate no longer contains `book/`, `skills/`, `.github/` and
   `.vscode/`.
 
@@ -692,6 +693,14 @@ them by searching for the affected calls.
   message or an idle stream.** The actor's own `Drop` now runs, every other
   leftover message and idle stream is dropped, and a second such panic no longer
   aborts the process: the `JoinHandle` returns `Err(JoinError)`.
+
+- **A `kill()` followed at once by `stop()`, or by the drop of the last
+  `ActorRef`, always ends the actor as killed.** `on_stop` gets
+  `killed = true`, the result reports `killed: true`, and priority messages
+  still in the queue are discarded (`DiscardedAtShutdown` for a `tell`) instead
+  of processed. 0.17.x could see the second signal first and stop gracefully.
+  Code that calls both and reads `was_killed()`, or branches on `killed` in
+  `on_stop`, must expect `true`.
 
 - **A panic in an actor logs an ERROR record**,
   `Actor <identity> task is ending during a panic unwind; queued messages are discarded`.
