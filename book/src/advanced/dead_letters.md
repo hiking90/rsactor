@@ -10,7 +10,6 @@ Dead letters are messages that could not be delivered to their intended recipien
 | `Timeout` | Send or ask operation exceeded timeout | `tell_with_timeout` expired |
 | `ReplyDropped` | Reply channel dropped before response | Actor crashed during `ask` processing |
 | `DiscardedAtShutdown` | A `tell` (or an `ask` whose caller already gave up) was accepted into the mailbox, but the actor terminated before processing it; a still-awaited `ask` is recorded as `ReplyDropped` instead | `tell` still queued when `kill()` runs |
-| `RuntimeUnavailable` | A `blocking_*` call could not start its dedicated thread or runtime | Process thread limit reached (`EAGAIN`) |
 
 ## Observability
 

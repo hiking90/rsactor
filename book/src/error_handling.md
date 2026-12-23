@@ -21,7 +21,6 @@ The framework's built-in error type for communication failures:
 | `Error::Receive` | Reply channel was dropped before response | No |
 | `Error::Timeout` | Operation exceeded the specified timeout | Yes |
 | `Error::Downcast` | Reply type downcast failed (programming error) | No |
-| `Error::Runtime` | Actor lifecycle runtime failure | No |
 | `Error::MailboxCapacity` | Mailbox capacity configuration error | No |
 | `Error::Join` | Spawned task panicked or was cancelled | No |
 
