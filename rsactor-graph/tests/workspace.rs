@@ -166,17 +166,13 @@ fn an_error_nobody_reads_keeps_its_exit_code() {
     }
 }
 
-/// `false` in the place of `dot` fails without a word, like one that is killed.
+/// The `dot` of `tests/fixtures/failing_dot` fails without a word, like one that
+/// is killed. A link to the system's `false` would not do: a multi-call binary
+/// complains about the name it is called by.
 #[cfg(unix)]
 #[test]
 fn a_dot_that_says_nothing_is_reported_with_its_status() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("failing_dot");
-    std::fs::create_dir_all(&dir).expect("create the directory of `dot`");
-    let dot = dir.join("dot");
-    let _ = std::fs::remove_file(&dot);
-    let mut known = ["/usr/bin/false", "/bin/false"].into_iter();
-    let fails = known.find(|path| Path::new(path).exists());
-    std::os::unix::fs::symlink(fails.expect("`false`"), &dot).expect("link `dot`");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/failing_dot");
 
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = std::iter::once(dir).chain(std::env::split_paths(&path));

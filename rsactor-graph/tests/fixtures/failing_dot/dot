@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for a Graphviz `dot` that fails without a word, like one that is killed.
+exit 1
