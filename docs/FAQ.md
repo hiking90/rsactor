@@ -1,4 +1,3 @@
-<!-- filepath: /Volumes/Workspace/rust/rsactor/docs/FAQ.md -->
 # rsActor FAQ
 
 This FAQ provides answers to common questions about the `rsActor` framework.
@@ -111,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Manual Implementation Approach
 
 ```rust
-use rsactor::{Actor, ActorRef, Message, spawn, ActorResult};
+use rsactor::{Actor, ActorRef, Message, spawn};
 use anyhow::Result;
 
 // Define actor struct
@@ -160,6 +159,26 @@ async fn main() -> Result<()> {
 
 A6: To spawn an actor, you use the `spawn` function provided by `rsActor`:
 
+<!-- doctest
+use rsactor::{spawn, Actor, ActorRef};
+
+struct MyActor;
+
+impl Actor for MyActor {
+    type Args = String;
+    type Error = std::convert::Infallible;
+    type IdleEvent = ();
+
+    async fn on_start(_args: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(MyActor)
+    }
+}
+
+async fn example(args: String) {
+{block}
+}
+-->
+
 ```rust
 let (actor_ref, join_handle) = spawn::<MyActor>(args);
 ```
@@ -173,6 +192,29 @@ The `args` parameter is of type `MyActor::Args` and will be passed to the actor'
 **Q7: How do I send messages to an actor?**
 
 A7: `rsActor` provides several methods for sending messages to actors:
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
+
+#[derive(Actor)]
+struct MyActor;
+
+struct MyMessage;
+
+#[message_handlers]
+impl MyActor {
+    #[handler]
+    async fn handle_my_message(&mut self, _msg: MyMessage, _: &ActorRef<Self>) -> u32 {
+        0
+    }
+}
+
+async fn example(actor_ref: ActorRef<MyActor>) -> rsactor::Result<()> {
+{block}
+Ok(())
+}
+-->
 
 1.  **`ask`**: Send a message and await a reply.
     ```rust
@@ -194,7 +236,7 @@ A7: `rsActor` provides several methods for sending messages to actors:
     actor_ref.tell_with_timeout(MyMessage, Duration::from_secs(1)).await?;
     ```
 
-5.  **`blocking_ask`**: Blocking version of `ask` for use from any thread (no runtime context required).
+5.  **`blocking_ask`**: Blocking version of `ask` for a thread that may block, such as a `spawn_blocking` thread or a thread outside any Tokio runtime (no runtime context is required). In a task of a `current_thread` runtime, or on the thread that drives one, it panics.
     ```rust
     // Without timeout (blocks indefinitely)
     let result = actor_ref.blocking_ask(MyMessage, None)?;
@@ -203,7 +245,7 @@ A7: `rsActor` provides several methods for sending messages to actors:
     let result = actor_ref.blocking_ask(MyMessage, Some(Duration::from_secs(5)))?;
     ```
 
-6.  **`blocking_tell`**: Blocking version of `tell` for use from any thread (no runtime context required).
+6.  **`blocking_tell`**: Blocking version of `tell` for the same threads. While the mailbox has room it returns at once on any thread. In a task of a `current_thread` runtime, or on the thread that drives one, it panics when the mailbox is full and the call would have to wait.
     ```rust
     // Without timeout (blocks indefinitely)
     actor_ref.blocking_tell(MyMessage, None)?;
@@ -211,6 +253,8 @@ A7: `rsActor` provides several methods for sending messages to actors:
     // With timeout
     actor_ref.blocking_tell(MyMessage, Some(Duration::from_secs(5)))?;
     ```
+
+On a worker thread of a multi-thread runtime a blocking call that has to wait (`blocking_ask` always, `blocking_tell` only on a full mailbox) waits inside `tokio::task::block_in_place` and holds that worker meanwhile, so async code should use `ask` and `tell`. The rustdoc of each method lists every calling context.
 
 **Note:** The earlier `ask_blocking` / `tell_blocking` methods have been removed. Use `blocking_ask` / `blocking_tell` instead.
 
@@ -222,7 +266,7 @@ A8: To stop an actor, you can use:
     ```rust
     actor_ref.stop().await;
     ```
-    This sends a stop signal to the actor and waits for it to shut down cleanly. The actor will continue processing its current message, then call `on_stop` before terminating.
+    This queues a stop signal in the mailbox and returns once the signal is queued, not when the actor has stopped. The actor handles the messages that were queued before the signal, then calls `on_stop` with `killed = false` and terminates. To wait until it has stopped, await `actor_ref.wait_stopped()` or the `JoinHandle` that `spawn` returned.
 
 2.  **Immediate Kill**:
     ```rust
@@ -231,11 +275,16 @@ A8: To stop an actor, you can use:
     This drops any messages still queued in the mailbox and terminates as soon as the actor returns to its message loop, calling `on_stop(killed=true)` before terminating. It is **cooperative, not preemptive**: a handler (or `on_idle`) that is *already running* finishes first — `kill()` cannot interrupt an in-flight `.await`, so a handler blocked forever blocks `kill()` too. See **Q: When should I use the priority channel vs the regular mailbox vs `kill()`?** for how to guard against hangs (timeouts, the `deadlock-detection` feature, isolating blocking work).
 
 3.  **From within the actor**:
-    An actor can stop itself by calling `actor_ref.stop()` or `actor_ref.kill()` within its own methods.
+    An actor can stop itself by calling `actor_ref.stop()` or `actor_ref.kill()` within its own methods. `kill()` never waits. `stop()` waits for space in the mailbox as `tell` does, so a handler that awaits it while the actor's own mailbox is full never returns (see Q23); call it from a task started with `tokio::spawn` when the mailbox may be full.
 
 **Q9: How do I define message types?**
 
 A9: Message types in `rsActor` are just regular Rust types (structs or enums) that can carry the data needed for the actor to process the request. Message types should be `Send + 'static` to be safely sent across threads.
+
+<!-- doctest
+struct Record;
+struct QueryParams;
+-->
 
 ```rust
 // Simple message with no data
@@ -261,6 +310,33 @@ enum DatabaseCommand {
 A10: There are two approaches to handle messages:
 
 ### Recommended Approach: Using `#[message_handlers]` Macro
+
+<!-- doctest
+#[derive(Clone)]
+struct User {
+    id: u64,
+    name: String,
+    email: Option<String>,
+}
+
+type UserId = u64;
+
+#[derive(Debug)]
+struct UserError;
+
+impl std::fmt::Display for UserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("user error")
+    }
+}
+
+struct Ping;
+
+struct AddUser {
+    name: String,
+    email: Option<String>,
+}
+-->
 
 ```rust
 use rsactor::{Actor, ActorRef, message_handlers};
@@ -295,6 +371,31 @@ impl UserManagerActor {
 ```
 
 ### Manual Implementation: Using `Message<T>` Trait
+
+<!-- doctest
+use rsactor::{Actor, ActorRef, Message};
+
+#[derive(Clone)]
+struct User {
+    id: u64,
+    name: String,
+    email: Option<String>,
+}
+
+type UserId = u64;
+struct UserError;
+
+struct AddUser {
+    name: String,
+    email: Option<String>,
+}
+
+#[derive(Actor)]
+struct UserManagerActor {
+    users: std::collections::HashMap<u64, User>,
+    next_id: u64,
+}
+-->
 
 ```rust
 impl Message<AddUser> for UserManagerActor {
@@ -331,7 +432,7 @@ A11: The lifecycle of an actor in `rsActor` follows these stages:
     *   Actor is spawned with arguments via `spawn::<Actor>(args)`.
     *   The framework calls `on_start(args, actor_ref)` to create the actor instance.
     *   If `on_start` returns `Ok(actor_instance)`, the actor enters the running state.
-    *   If `on_start` returns `Err(e)`, the actor fails to start, and the `JoinHandle` resolves with an error.
+    *   If `on_start` returns `Err(e)`, the actor fails to start, and the `JoinHandle` resolves to `ActorResult::Failed` with `ActorFailure::OnStart` (see Q13).
 
 2.  **Running**:
     *   The actor processes messages from its mailbox.
@@ -339,7 +440,7 @@ A11: The lifecycle of an actor in `rsActor` follows these stages:
     *   This continues until the actor is stopped or encounters an error.
 
 3.  **Termination**:
-    *   When the actor is stopping (either due to `stop()`, `kill()`, or an `on_idle` error), the framework calls `on_stop(actor_weak, killed)`.
+    *   When the actor is stopping (due to `stop()`, `kill()`, the last strong `ActorRef` being dropped, or an `on_idle` error), the framework calls `on_stop(actor_weak, killed)`.
     *   After `on_stop` completes, the `JoinHandle` resolves to an `ActorResult` that hands the actor instance back to the caller (see Q12). A panic takes a different path: see Q13.
 
 The actor's lifecycle methods are:
@@ -347,7 +448,7 @@ The actor's lifecycle methods are:
 *   `on_start(args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error>`: Called when the actor is starting. Creates and returns the actor instance.
 *   `on_idle(&mut self, event: Self::IdleEvent, actor_weak: &ActorWeak<Self>) -> Result<(), Self::Error>`: Called for each event yielded by a `Stream` registered via `ActorRef::subscribe_idle`, but only while the mailbox is empty.
     *   Requires the associated type `Actor::IdleEvent` (set to `()` when there is no idle work; `#[derive(Actor)]` fills this in automatically).
-    *   Requires the idle channel to be enabled at spawn time via `SpawnOptions::new().with_idle()`. Without it, `subscribe_idle` returns `Error::IdleChannelNotEnabled` and `on_idle` is never called. Check at runtime with `actor_ref.has_idle_channel()`.
+    *   Requires the idle channel to be enabled at spawn time via `SpawnOptions::new().with_idle()`. Without it, `subscribe_idle` fails and `on_idle` is never called. The failure is an `IdleSubscribeError`, which holds `Error::IdleChannelNotEnabled` in its `error` field and hands the rejected stream back; `?` converts it into `rsactor::Error`. Check at runtime with `actor_ref.has_idle_channel()`.
     *   If `on_idle` returns `Err(e)`, the actor runs `on_stop` and terminates with `ActorResult::Failed { failure: ActorFailure::OnIdle { .. }, .. }` (or `ActorFailure::OnIdleThenOnStop` if `on_stop` fails too).
 *   `on_stop(&mut self, actor_weak: &ActorWeak<Self>, killed: bool) -> Result<(), Self::Error>`: Called when the actor is stopping (including after `on_idle` errors). The `killed` parameter is `true` if the actor was killed, and `false` if it was stopped gracefully.
 
@@ -389,7 +490,7 @@ A13: Error handling in `rsActor` happens at several levels:
 
     Under `panic = "abort"` the process ends at the panic instead. It's generally recommended to handle errors gracefully within your actor logic and return `Result` types from `on_start` and `on_idle`, and use `Result` as reply types for messages where appropriate, rather than relying on panics.
 *   **Message Handling:** For message handling, the `Message<T>::handle` method can return any type as its `Reply`, including a `Result` type. If your message handler might fail, it's a good practice to use a `Result` type as the `Reply` type.
-*   **Sending Messages:** The methods for sending messages (`ask`, `tell`, etc.) return `Result<R, rsactor::Error>`, where `R` is the reply type of the message. These methods can fail if the actor has stopped, the mailbox is full, or a timeout occurs.
+*   **Sending Messages:** The methods for sending messages (`ask`, `tell`, etc.) return `Result<R, rsactor::Error>`, where `R` is the reply type of the message (`()` for the `tell` family). The usual failures are `Error::Send` when the actor's channel is closed (the actor has stopped, or has begun to stop), `Error::Receive` when an `ask` was accepted but the actor ended without replying, and `Error::Timeout` when a timeout given to the call elapses. The priority variants return `Error::PriorityChannelNotEnabled` for an actor spawned without the priority channel. A full mailbox is not an error for `tell` and `ask`: they wait for space (see Q23).
 
 ## Advanced Usage
 
@@ -445,6 +546,45 @@ A14: Yes, `rsActor` provides mechanisms for working with blocking code:
 1.  **Within Message Handlers:**
     If a message handler needs to perform blocking operations, you can use `tokio::task::spawn_blocking`:
 
+    <!-- doctest
+    use rsactor::{Actor, ActorRef, Message};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Actor)]
+    struct FileProcessorActor;
+
+    struct ProcessFile {
+        path: PathBuf,
+    }
+
+    struct Stats {
+        bytes: u64,
+    }
+
+    #[derive(Debug)]
+    enum FileError {
+        Io(std::io::Error),
+        Join(tokio::task::JoinError),
+    }
+
+    impl From<std::io::Error> for FileError {
+        fn from(error: std::io::Error) -> Self {
+            FileError::Io(error)
+        }
+    }
+
+    impl From<tokio::task::JoinError> for FileError {
+        fn from(error: tokio::task::JoinError) -> Self {
+            FileError::Join(error)
+        }
+    }
+
+    fn process_file_synchronously(path: &Path) -> Result<Stats, FileError> {
+        let bytes = std::fs::metadata(path)?.len();
+        Ok(Stats { bytes })
+    }
+    -->
+
     ```rust
     impl Message<ProcessFile> for FileProcessorActor {
         type Reply = Result<Stats, FileError>;
@@ -464,6 +604,30 @@ A14: Yes, `rsActor` provides mechanisms for working with blocking code:
 2.  **Sending Messages from Blocking Contexts:**
     If you need to send messages to actors from within a blocking context, use the `blocking_ask` and `blocking_tell` methods:
 
+    <!-- doctest
+    use rsactor::{message_handlers, Actor, ActorRef};
+    use std::time::Duration;
+
+    #[derive(Actor)]
+    struct LookupActor;
+
+    struct Query {
+        id: u64,
+    }
+
+    #[message_handlers]
+    impl LookupActor {
+        #[handler]
+        async fn handle_query(&mut self, msg: Query, _: &ActorRef<Self>) -> u64 {
+            msg.id
+        }
+    }
+
+    async fn example(actor_ref: ActorRef<LookupActor>) {
+    {block}
+    }
+    -->
+
     ```rust
     tokio::task::spawn_blocking(move || {
         // Some blocking work...
@@ -480,7 +644,42 @@ A14: Yes, `rsActor` provides mechanisms for working with blocking code:
 
 **Q15: How do I test actors?**
 
-A15: Testing actors can be done in several ways:
+A15: Testing actors can be done in several ways. The tests below use a `CounterActor` that takes its initial count as `Args` and handles `Increment` and `GetCount` as the actor of Q5 does.
+
+<!-- doctest
+use rsactor::{message_handlers, spawn, Actor, ActorRef};
+
+struct CounterActor {
+    count: u32,
+}
+
+impl Actor for CounterActor {
+    type Args = u32;
+    type Error = std::convert::Infallible;
+    type IdleEvent = ();
+
+    async fn on_start(count: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(CounterActor { count })
+    }
+}
+
+struct Increment(u32);
+struct GetCount;
+
+#[message_handlers]
+impl CounterActor {
+    #[handler]
+    async fn handle_increment(&mut self, msg: Increment, _: &ActorRef<Self>) -> u32 {
+        self.count += msg.0;
+        self.count
+    }
+
+    #[handler]
+    async fn handle_get_count(&mut self, _msg: GetCount, _: &ActorRef<Self>) -> u32 {
+        self.count
+    }
+}
+-->
 
 1.  **Integration-style tests**:
     Spawn the actor and interact with it directly:
@@ -500,8 +699,8 @@ A15: Testing actors can be done in several ways:
     }
     ```
 
-2.  **Test message handlers directly**:
-    You can instantiate your actor struct and call the Message trait's handle method directly by spawning a temporary actor:
+2.  **Test message handlers**:
+    A handler takes an `&ActorRef<Self>`, and only the spawn functions create one. Handlers are therefore tested through a spawned actor as well, one test per handler or per sequence of messages:
 
     ```rust
     #[tokio::test]
@@ -545,9 +744,10 @@ A15: Testing actors can be done in several ways:
 
 **Q16: Can I use custom error types?**
 
-A16: Yes, you can use any error type that implements `Send + Debug + 'static` as the `Actor::Error` type:
+A16: Yes. `Actor::Error` can be any type that implements `Send`, `Display` and `Debug`. The runtime logs a failed lifecycle hook through `Display`. A derive such as the one of `thiserror` writes that impl:
 
-```rust
+<!-- doctest-ignore: thiserror and sqlx are not dependencies of the harness -->
+```rust,ignore
 #[derive(Debug, thiserror::Error)]
 enum MyActorError {
     #[error("Database error: {0}")]
@@ -559,9 +759,35 @@ enum MyActorError {
     #[error("Network timeout")]
     NetworkTimeout,
 }
+```
 
+The actor names the type as its `Error`, and its lifecycle hooks return it:
+
+<!-- doctest
+use rsactor::{Actor, ActorRef};
+use std::path::PathBuf;
+
+struct Config {
+    data_file: PathBuf,
+}
+
+#[derive(Debug)]
+enum MyActorError {
+    FileNotFound(String),
+}
+
+impl std::fmt::Display for MyActorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MyActorError::FileNotFound(path) => write!(f, "File not found: {path}"),
+        }
+    }
+}
+-->
+
+```rust
 struct MyActor {
-    // ...
+    config: Config,
 }
 
 impl Actor for MyActor {
@@ -570,7 +796,12 @@ impl Actor for MyActor {
     type IdleEvent = ();
 
     async fn on_start(args: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
-        // ...
+        if !args.data_file.exists() {
+            return Err(MyActorError::FileNotFound(
+                args.data_file.display().to_string(),
+            ));
+        }
+        Ok(MyActor { config: args })
     }
 }
 ```
@@ -580,9 +811,33 @@ impl Actor for MyActor {
 A17: `rsActor` does not have a built-in supervision system like some other actor frameworks (e.g., Akka). However, you can implement a simple supervision pattern by:
 
 1.  Monitoring the `JoinHandle` of child actors:
+
+    <!-- doctest
+    use rsactor::{spawn, Actor, ActorRef, ActorResult};
+
+    #[derive(Clone)]
+    struct ChildArgs;
+
+    struct ChildActor;
+
+    impl Actor for ChildActor {
+        type Args = ChildArgs;
+        type Error = std::convert::Infallible;
+        type IdleEvent = ();
+
+        async fn on_start(_args: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(ChildActor)
+        }
+    }
+
+    async fn example(child_args: ChildArgs) {
+    {block}
+    }
+    -->
+
     ```rust
-    // Spawn child actor
-    let (child_ref, child_handle) = spawn::<ChildActor>(child_args);
+    // Spawn child actor. The arguments are cloned so that a restart can reuse them.
+    let (child_ref, child_handle) = spawn::<ChildActor>(child_args.clone());
 
     // Monitor the child's JoinHandle in another task
     tokio::spawn(async move {
@@ -617,37 +872,176 @@ A17: `rsActor` does not have a built-in supervision system like some other actor
     `Err(JoinError)`. See Q13 for what else happens when an actor panics.
 
 2.  Creating a supervisor actor that manages child actors:
+
+    <!-- doctest
+    use rsactor::{message_handlers, spawn, Actor, ActorRef, ActorResult, Identity};
+    use std::collections::HashMap;
+    use tokio::task::JoinError;
+
+    #[derive(Clone)]
+    struct ChildArgs;
+
+    struct ChildActor;
+
+    impl Actor for ChildActor {
+        type Args = ChildArgs;
+        type Error = std::convert::Infallible;
+        type IdleEvent = ();
+
+        async fn on_start(_args: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(ChildActor)
+        }
+    }
+    -->
+
     ```rust
+    #[derive(Actor)]
     struct SupervisorActor {
-        children: HashMap<ActorId, ChildInfo>,
+        children: HashMap<Identity, ActorRef<ChildActor>>,
     }
 
+    struct SpawnChild(ChildArgs);
+
+    struct ChildTerminated {
+        id: Identity,
+        result: Result<ActorResult<ChildActor>, JoinError>,
+        args: ChildArgs, // Kept for a possible restart
+    }
+
+    #[message_handlers]
     impl SupervisorActor {
-        async fn spawn_child(&mut self, args: ChildArgs) -> Result<ActorRef<ChildActor>> {
+        #[handler]
+        async fn handle_spawn_child(
+            &mut self,
+            msg: SpawnChild,
+            actor_ref: &ActorRef<Self>,
+        ) -> ActorRef<ChildActor> {
+            let args = msg.0;
             let (child_ref, child_handle) = spawn::<ChildActor>(args.clone());
             let child_id = child_ref.identity();
 
-            // Monitor child in background task
-            let supervisor_ref = self.self_ref.clone();
+            // Monitor the child in a background task. The task holds a weak
+            // reference, so it does not keep the supervisor alive.
+            let supervisor = actor_ref.downgrade();
             tokio::spawn(async move {
                 let result = child_handle.await;
-                // Notify supervisor about child termination
-                supervisor_ref.tell(ChildTerminated {
-                    id: child_id,
-                    result,
-                    args, // Keep args for possible restart
-                }).await;
+                // Notify the supervisor, unless it has stopped in the meantime
+                if let Some(supervisor) = supervisor.upgrade() {
+                    let terminated = ChildTerminated {
+                        id: child_id,
+                        result,
+                        args,
+                    };
+                    let _ = supervisor.tell(terminated).await;
+                }
             });
 
-            self.children.insert(child_id, ChildInfo { ref: child_ref.clone() });
-            Ok(child_ref)
+            self.children.insert(child_id, child_ref.clone());
+            child_ref
+        }
+
+        #[handler]
+        async fn handle_child_terminated(&mut self, msg: ChildTerminated, _: &ActorRef<Self>) {
+            self.children.remove(&msg.id);
+            // Inspect `msg.result` as in the first example, and spawn a
+            // replacement from `msg.args` if the policy says so.
         }
     }
     ```
 
+    The supervisor receives its own `ActorRef` as a handler argument and does not store it. An actor that keeps a strong reference to itself in a field is never stopped by its references being dropped, because one reference always remains; for a reference to itself it stores the `ActorWeak` that `ActorRef::downgrade` returns.
+
 **Q18: How to communicate between actors?**
 
-A18: Actors communicate by sending messages to each other:
+A18: Actors communicate by sending messages to each other. An actor that sends to another one holds that actor's `ActorRef`, here in the fields `inventory_actor` and `payment_actor`:
+
+<!-- doctest
+use rsactor::{Actor, ActorRef, Message};
+use std::collections::HashMap;
+
+#[derive(Clone)]
+struct Order {
+    id: u64,
+    items: Vec<String>,
+    total_amount: u64,
+}
+
+struct PaymentMethod;
+struct PaymentError;
+
+struct ProcessOrder {
+    order: Order,
+    payment_method: PaymentMethod,
+}
+
+enum OrderStatus {
+    Completed(Order),
+}
+
+enum OrderError {
+    ItemsOutOfStock(Vec<String>),
+    PaymentFailed(PaymentError),
+    Actor(rsactor::Error),
+}
+
+impl From<rsactor::Error> for OrderError {
+    fn from(error: rsactor::Error) -> Self {
+        OrderError::Actor(error)
+    }
+}
+
+struct CheckInventory {
+    items: Vec<String>,
+}
+
+struct InventoryStatus {
+    all_available: bool,
+    missing_items: Vec<String>,
+}
+
+#[derive(Actor)]
+struct InventoryActor;
+
+impl Message<CheckInventory> for InventoryActor {
+    type Reply = InventoryStatus;
+
+    async fn handle(&mut self, _msg: CheckInventory, _: &ActorRef<Self>) -> Self::Reply {
+        InventoryStatus {
+            all_available: true,
+            missing_items: Vec::new(),
+        }
+    }
+}
+
+struct ProcessPayment {
+    amount: u64,
+    payment_method: PaymentMethod,
+}
+
+#[derive(Actor)]
+struct PaymentActor;
+
+impl Message<ProcessPayment> for PaymentActor {
+    type Reply = Result<(), PaymentError>;
+
+    async fn handle(&mut self, _msg: ProcessPayment, _: &ActorRef<Self>) -> Self::Reply {
+        Ok(())
+    }
+}
+
+#[derive(Actor)]
+struct OrderProcessorActor {
+    inventory_actor: ActorRef<InventoryActor>,
+    payment_actor: ActorRef<PaymentActor>,
+    orders: HashMap<u64, Order>,
+}
+
+impl OrderProcessorActor {
+    fn validate_order(&self, order: &Order) -> Result<Order, OrderError> {
+        Ok(order.clone())
+    }
+}
+-->
 
 ```rust
 impl Message<ProcessOrder> for OrderProcessorActor {
@@ -688,6 +1082,49 @@ impl Message<ProcessOrder> for OrderProcessorActor {
 
 A19: The request-response pattern is built into `rsActor` through the `ask` method and `Message<T>::Reply` type:
 
+<!-- doctest
+use rsactor::{Actor, ActorRef, Message};
+use std::collections::HashMap;
+
+type UserId = u64;
+
+struct User {
+    name: String,
+}
+
+struct UserDetails {
+    name: String,
+}
+
+impl From<&User> for UserDetails {
+    fn from(user: &User) -> Self {
+        UserDetails {
+            name: user.name.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum UserError {
+    UserNotFound(UserId),
+}
+
+impl std::fmt::Display for UserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UserError::UserNotFound(id) => write!(f, "user {id} not found"),
+        }
+    }
+}
+
+impl std::error::Error for UserError {}
+
+#[derive(Actor)]
+struct UserManagerActor {
+    users: HashMap<UserId, User>,
+}
+-->
+
 ```rust
 // Request message
 struct GetUserDetails {
@@ -706,11 +1143,12 @@ impl Message<GetUserDetails> for UserManagerActor {
     }
 }
 
-// Client code:
+// Client code. The first `?` is for the `rsactor::Error` of `ask`, the second
+// for the `UserError` in the reply; `anyhow::Error` takes both.
 async fn get_user_profile(
     user_manager: &ActorRef<UserManagerActor>,
     user_id: UserId,
-) -> Result<UserDetails, Error> {
+) -> anyhow::Result<UserDetails> {
     let user_details = user_manager.ask(GetUserDetails { user_id }).await??;
     Ok(user_details)
 }
@@ -721,6 +1159,31 @@ async fn get_user_profile(
 A20: Actor references can be shared by passing them during actor creation or via messages:
 
 1.  **Via constructor arguments**:
+
+    <!-- doctest
+    use rsactor::{spawn, Actor, ActorRef};
+
+    struct WorkerArgs {
+        id: u32,
+    }
+
+    struct WorkerActor;
+
+    impl Actor for WorkerActor {
+        type Args = WorkerArgs;
+        type Error = anyhow::Error;
+        type IdleEvent = ();
+
+        async fn on_start(_args: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(WorkerActor)
+        }
+    }
+
+    async fn example() {
+    {block}
+    }
+    -->
+
     ```rust
     struct CoordinatorActor {
         worker_actors: Vec<ActorRef<WorkerActor>>,
@@ -747,6 +1210,40 @@ A20: Actor references can be shared by passing them during actor creation or via
     ```
 
 2.  **Via messages**:
+
+    <!-- doctest
+    use rsactor::{spawn, Actor, ActorRef, Message};
+
+    struct WorkerArgs {
+        id: u32,
+    }
+
+    struct WorkerActor;
+
+    impl Actor for WorkerActor {
+        type Args = WorkerArgs;
+        type Error = anyhow::Error;
+        type IdleEvent = ();
+
+        async fn on_start(_args: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(WorkerActor)
+        }
+    }
+
+    #[derive(Actor)]
+    struct CoordinatorActor {
+        worker_actors: Vec<ActorRef<WorkerActor>>,
+    }
+
+    async fn example(
+        coordinator_ref: ActorRef<CoordinatorActor>,
+        worker_args: WorkerArgs,
+    ) -> rsactor::Result<()> {
+    {block}
+    Ok(())
+    }
+    -->
+
     ```rust
     struct RegisterWorker {
         worker: ActorRef<WorkerActor>,
@@ -768,6 +1265,8 @@ A20: Actor references can be shared by passing them during actor creation or via
 **Q21: Can I use generics with actors?**
 
 A21: Yes, you can define generic actors. Here's an example using both the recommended `#[message_handlers]` approach and the manual approach:
+
+<!-- doctest -->
 
 ### Recommended Approach: Using `#[message_handlers]` Macro
 
@@ -842,7 +1341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Manual Implementation: Using `Message<T>` Trait
 
 ```rust
-use rsactor::{Actor, ActorRef, Message, spawn, ActorResult};
+use rsactor::{Actor, ActorRef, Message, spawn};
 use anyhow::Result;
 use std::fmt::Debug;
 
@@ -903,7 +1402,6 @@ impl<T: Send + Debug + Clone + 'static> Message<ClearValue> for GenericActor<T> 
     }
 }
 
-/*
 #[tokio::main]
 async fn main() -> Result<()> {
     // Usage with String
@@ -925,7 +1423,6 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
-*/
 ```
 
 Each impl covers every instantiation of the generic actor. The `#[message_handlers]` macro generates the same impls and is the recommended approach, because it reduces boilerplate.
@@ -936,12 +1433,21 @@ A22: The `on_idle` method is an idle handler in the `rsActor` framework. Instead
 
 To use `on_idle` you must:
 *   Declare the associated type `Actor::IdleEvent`, the type of event the streams yield. Set it to `()` when there is no idle work; `#[derive(Actor)]` fills it in as `()` automatically.
-*   Enable the idle channel at spawn time, since it is **opt-in**: spawn with `spawn_with_options(args, SpawnOptions::new().with_idle())`. Without `with_idle()`, `subscribe_idle` returns `Error::IdleChannelNotEnabled` and `on_idle` is never called. Check at runtime with `actor_ref.has_idle_channel()`.
+*   Enable the idle channel at spawn time, since it is **opt-in**: spawn with `spawn_with_options(args, SpawnOptions::new().with_idle())`. Without `with_idle()`, `subscribe_idle` fails with an `IdleSubscribeError` that holds `Error::IdleChannelNotEnabled`, and `on_idle` is never called. Check at runtime with `actor_ref.has_idle_channel()`.
 *   Register one or more streams with `actor_ref.subscribe_idle(stream)`, typically in `on_start` (it is also valid from message handlers). Map each stream's items to your `IdleEvent` type.
 
 Here's how to use it effectively:
 
 *   **Periodic Tasks:** Subscribe interval streams that yield tick events. Each tick is delivered to `on_idle` only while the mailbox is empty:
+
+    <!-- doctest
+    use rsactor::{Actor, ActorRef, ActorWeak};
+
+    impl MyActor {
+        fn process_high_frequency_work(&mut self) {}
+        fn process_low_frequency_work(&mut self) {}
+    }
+    -->
 
     ```rust
     use futures::stream::StreamExt;
@@ -989,8 +1495,20 @@ Here's how to use it effectively:
 
 *   **Consuming Events:** Subscribe a stream wrapping a channel or other event source and handle each item in `on_idle`. Do not loop inside a single `on_idle` call — return after handling one event and the runtime will call you again for the next:
 
+    <!-- doctest
+    use rsactor::{Actor, ActorRef, ActorWeak};
+
+    struct Event;
+
+    impl EventProcessorActor {
+        fn process_event(&mut self, _event: Event) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    -->
+
     ```rust
-    use futures::stream::StreamExt;
+    use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
 
     struct EventProcessorActor {
@@ -1016,9 +1534,37 @@ Here's how to use it effectively:
 
 *   **Background Processing:** Map a stream to a unit event and drain a work queue one item per call. Returning `Ok(())` lets the runtime deliver the next event:
 
+    <!-- doctest
+    use rsactor::{Actor, ActorRef, ActorWeak};
+
+    struct WorkItem;
+
+    struct QueueActor {
+        queue: Vec<WorkItem>,
+    }
+
+    impl QueueActor {
+        fn process_work_item(&mut self, _item: WorkItem) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Actor for QueueActor {
+        type Args = ();
+        type Error = anyhow::Error;
+        type IdleEvent = ();
+
+        async fn on_start(_args: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(QueueActor { queue: Vec::new() })
+        }
+
+    {block}
+    }
+    -->
+
     ```rust
     async fn on_idle(&mut self, _event: (), _actor_weak: &ActorWeak<Self>) -> Result<(), Self::Error> {
-        // Process one batch of work items per call
+        // Process one work item per call
         if let Some(work_item) = self.queue.pop() {
             self.process_work_item(work_item)?;
         }
@@ -1028,6 +1574,29 @@ Here's how to use it effectively:
 
 *   **Combine multiple sources:** Subscribe several streams, each mapped to a variant of a shared `IdleEvent` enum. The runtime merges them and dispatches each yielded event to `on_idle`:
 
+    <!-- doctest
+    use futures::stream::StreamExt;
+    use rsactor::{Actor, ActorRef, ActorWeak};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::{IntervalStream, ReceiverStream};
+
+    #[derive(Debug)]
+    struct Command;
+
+    struct ControlActor;
+
+    impl ControlActor {
+        fn handle_command(&mut self, _command: Command) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn perform_health_check(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    -->
+
     ```rust
     #[derive(Debug)]
     enum IdleEvent {
@@ -1035,21 +1604,27 @@ Here's how to use it effectively:
         HealthCheck,
     }
 
-    async fn on_start(_args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
-        actor_ref.subscribe_idle(command_stream.map(IdleEvent::Command))?;
-        actor_ref.subscribe_idle(
-            IntervalStream::new(tokio::time::interval(Duration::from_secs(10)))
-                .map(|_| IdleEvent::HealthCheck),
-        )?;
-        Ok(Self { /* ... */ })
-    }
+    impl Actor for ControlActor {
+        type Args = mpsc::Receiver<Command>;
+        type Error = anyhow::Error;
+        type IdleEvent = IdleEvent;
 
-    async fn on_idle(&mut self, event: IdleEvent, _actor_weak: &ActorWeak<Self>) -> Result<(), Self::Error> {
-        match event {
-            IdleEvent::Command(cmd) => self.handle_command(cmd)?,
-            IdleEvent::HealthCheck => self.perform_health_check()?,
+        async fn on_start(commands: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
+            actor_ref.subscribe_idle(ReceiverStream::new(commands).map(IdleEvent::Command))?;
+            actor_ref.subscribe_idle(
+                IntervalStream::new(tokio::time::interval(Duration::from_secs(10)))
+                    .map(|_| IdleEvent::HealthCheck),
+            )?;
+            Ok(ControlActor { /* ... */ })
         }
-        Ok(())
+
+        async fn on_idle(&mut self, event: IdleEvent, _actor_weak: &ActorWeak<Self>) -> Result<(), Self::Error> {
+            match event {
+                IdleEvent::Command(cmd) => self.handle_command(cmd)?,
+                IdleEvent::HealthCheck => self.perform_health_check()?,
+            }
+            Ok(())
+        }
     }
     ```
 
@@ -1059,6 +1634,17 @@ A23: Backpressure is important to prevent overwhelming actors with more messages
 
 1.  **Mailbox Capacity**:
     When spawning an actor, you can specify the mailbox size:
+
+    <!-- doctest
+    use rsactor::{spawn_with_mailbox_capacity, Actor};
+
+    #[derive(Actor)]
+    struct MyActor;
+
+    async fn example(args: MyActor) {
+    {block}
+    }
+    -->
 
     ```rust
     let mailbox_capacity = 100;
@@ -1070,27 +1656,54 @@ A23: Backpressure is important to prevent overwhelming actors with more messages
     ⚠️ **Never issue a no-timeout `tell`/`stop` to the actor's own `ActorRef` from inside one of its handlers when the mailbox may be full.** The only consumer of the mailbox is the actor's own loop, which is parked awaiting that handler — the wait can never be satisfied and `kill()` cannot interrupt it. Use `tell_with_timeout`, enlarge the mailbox, or send from a spawned task. (With the `deadlock-detection` feature enabled, this situation panics immediately instead of hanging; a full-mailbox self-`ask` is likewise detected.)
 
 2.  **Rate Limiting**:
-    Implement rate limiting within the actor:
+    Implement rate limiting within the actor. `RateLimiter` stands for the limiter of your choice; `rsActor` does not provide one:
+
+    <!-- doctest
+    use rsactor::{Actor, ActorRef, Message};
+
+    struct RateLimiter;
+
+    impl RateLimiter {
+        fn new(_rate: u32) -> Self {
+            RateLimiter
+        }
+
+        async fn acquire_one(&self) {}
+    }
+
+    struct RateLimitConfig {
+        rate: u32,
+    }
+
+    struct ProcessRequest;
+    struct Response;
+
+    impl RateLimitedActor {
+        fn process(&mut self, _msg: ProcessRequest) -> anyhow::Result<Response> {
+            Ok(Response)
+        }
+    }
+    -->
 
     ```rust
     struct RateLimitedActor {
         limiter: RateLimiter,
-        // ...
     }
 
     impl Actor for RateLimitedActor {
-        // ...
+        type Args = RateLimitConfig;
+        type Error = anyhow::Error;
+        type IdleEvent = ();
 
         async fn on_start(args: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
             Ok(Self {
                 limiter: RateLimiter::new(args.rate),
-                // ...
             })
         }
     }
 
     impl Message<ProcessRequest> for RateLimitedActor {
-        type Reply = Result<Response, Error>;
+        type Reply = anyhow::Result<Response>;
 
         async fn handle(&mut self, msg: ProcessRequest, _actor_ref: &ActorRef<Self>) -> Self::Reply {
             // Wait for rate limiter to allow processing
@@ -1104,6 +1717,28 @@ A23: Backpressure is important to prevent overwhelming actors with more messages
 
 3.  **Flow Control with Acknowledgments**:
     Use explicit acknowledgments to implement flow control:
+
+    <!-- doctest
+    use rsactor::{Actor, ActorRef, Message};
+
+    struct Item;
+
+    struct ProcessItem {
+        item: Item,
+    }
+
+    #[derive(Actor)]
+    struct ProcessingActor;
+
+    impl ProcessingActor {
+        fn process(&mut self, _item: Item) {}
+    }
+
+    async fn example(actor_ref: ActorRef<ProcessingActor>, items: Vec<Item>) -> rsactor::Result<()> {
+    {block}
+    Ok(())
+    }
+    -->
 
     ```rust
     // Sender side
@@ -1126,6 +1761,39 @@ A23: Backpressure is important to prevent overwhelming actors with more messages
 4.  **Batching**:
     Process items in batches to reduce message overhead:
 
+    <!-- doctest
+    use rsactor::{Actor, ActorRef, Message};
+
+    struct Item;
+
+    struct ProcessBatch {
+        items: Vec<Item>,
+    }
+
+    struct BatchResult {
+        processed: usize,
+    }
+
+    #[derive(Actor)]
+    struct BatchProcessorActor;
+
+    impl BatchProcessorActor {
+        fn process_batch(&mut self, items: Vec<Item>) -> BatchResult {
+            BatchResult {
+                processed: items.len(),
+            }
+        }
+    }
+
+    async fn example(
+        actor_ref: ActorRef<BatchProcessorActor>,
+        batch_of_items: Vec<Item>,
+    ) -> rsactor::Result<()> {
+    {block}
+    Ok(())
+    }
+    -->
+
     ```rust
     // Instead of sending individual items:
     actor_ref.ask(ProcessBatch { items: batch_of_items }).await?;
@@ -1145,6 +1813,54 @@ A23: Backpressure is important to prevent overwhelming actors with more messages
 
 A24: rsActor provides a comprehensive type safety system for actor messaging through two complementary approaches:
 
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+
+struct IncrementMsg(u32);
+struct ResetMsg;
+struct PingMsg;
+
+#[derive(Actor)]
+struct CounterActor {
+    count: u32,
+}
+
+#[message_handlers]
+impl CounterActor {
+    #[handler]
+    async fn handle_increment(&mut self, msg: IncrementMsg, _: &ActorRef<Self>) -> u32 {
+        self.count += msg.0;
+        self.count
+    }
+
+    #[handler]
+    async fn handle_reset(&mut self, _msg: ResetMsg, _: &ActorRef<Self>) {
+        self.count = 0;
+    }
+
+    #[handler]
+    async fn handle_ping(&mut self, _msg: PingMsg, _: &ActorRef<Self>) {}
+}
+
+#[derive(Actor)]
+struct LoggerActor;
+
+#[message_handlers]
+impl LoggerActor {
+    #[handler]
+    async fn handle_ping(&mut self, _msg: PingMsg, _: &ActorRef<Self>) {}
+}
+
+async fn example(
+    actor_ref: ActorRef<CounterActor>,
+    actor1: ActorRef<CounterActor>,
+    actor2: ActorRef<LoggerActor>,
+) -> rsactor::Result<()> {
+{block}
+Ok(())
+}
+-->
+
 1. **Compile-time Type Safety with `ActorRef<T>`**:
    - The primary actor reference type you'll use in most cases
    - Fully leverages Rust's type system for static verification
@@ -1162,25 +1878,14 @@ A24: rsActor provides a comprehensive type safety system for actor messaging thr
      ```
 
 2. **Type-Erased Actor Management with Traits**:
-   - `ActorControl` trait: Type-erased lifecycle management (stop, kill, is_alive)
+   - `ActorControl` trait: Type-erased lifecycle management (`stop`, `kill`, `wait_stopped`, `is_alive`)
    - `TellHandler<M>` / `AskHandler<M, R>`: Type-erased message sending for specific message types
    - Useful for storing different actor types in collections while maintaining message type safety
    - Example:
      ```rust
-     use rsactor::{ActorControl, TellHandler, AskHandler};
+     use rsactor::{ActorControl, TellHandler};
 
-     // Store different actor types with unified lifecycle control
-     let controls: Vec<Box<dyn ActorControl>> = vec![
-         (&actor1).into(),
-         (&actor2).into(),
-     ];
-
-     // Stop all actors gracefully
-     for control in &controls {
-         control.stop().await;
-     }
-
-     // Or store handlers for specific message types
+     // Store actors of different types as handlers of one message type
      let handlers: Vec<Box<dyn TellHandler<PingMsg>>> = vec![
          (&actor1).into(),
          (&actor2).into(),
@@ -1190,8 +1895,20 @@ A24: rsActor provides a comprehensive type safety system for actor messaging thr
      for handler in &handlers {
          handler.tell(PingMsg).await?;
      }
+
+     // Or store them with unified lifecycle control
+     let controls: Vec<Box<dyn ActorControl>> = vec![
+         (&actor1).into(),
+         (&actor2).into(),
+     ];
+
+     // Stop all actors gracefully, then wait until each one has stopped
+     for control in &controls {
+         control.stop().await;
+     }
+     for control in &controls {
+         control.wait_stopped().await;
+     }
      ```
 
 The combination of compile-time type safety with `ActorRef<T>` and type-erased traits provides both safety and flexibility, making it suitable for a wide range of actor system designs.
-
-*This FAQ is based on the state of the `rsActor` project as of its `README.md` and `src/lib.rs` on May 25, 2025. Features and behaviors may change in future versions.*

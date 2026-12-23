@@ -23,4 +23,3 @@ book/src/getting_started.md
 book/src/macros.md
 book/src/macros/unified_macro.md
 book/src/timeouts.md
-docs/FAQ.md
