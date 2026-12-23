@@ -72,8 +72,7 @@ When the tracing feature is enabled, rsActor automatically traces:
 ### Message Processing
 - **Message Handler Processing**: Automatic message processing traces
   - Actor ID and message type (detected automatically during downcasting)
-  - Processing start and completion events
-  - Processing duration in milliseconds
+  - One `DEBUG` event per handled message with its processing time
   - Reply sending status (for ask operations)
   - Error handling and error reply sending
 
@@ -109,8 +108,8 @@ WARN  rsactor::actor: Unhandled message type expected_types=["Ping", "Increment"
 
 The tracing feature is designed with minimal performance impact:
 
-- **Zero cost when disabled**: When the tracing feature is not enabled, all tracing code is completely removed at compile time
-- **Conditional compilation**: All tracing code uses `#[cfg(feature = "tracing")]` attributes
+- **Conditional compilation**: The spans and the per-message timing are compiled only with the `tracing` feature
+- **Always compiled**: The log events (`debug!`, `info!`, `warn!`, `error!`) do not depend on the feature; each one checks whether a subscriber is interested in it
 - **Structured logging**: Uses the efficient `tracing` crate instead of string formatting
 
 ## Integration with Observability
@@ -128,13 +127,13 @@ See the following examples for complete tracing demonstrations:
 
 ```bash
 # Comprehensive tracing demonstration
-RUST_LOG=debug cargo run --example tracing_demo --features tracing
+cargo run --example tracing_demo --features tracing
 
 # Actor lifecycle and weak references
-RUST_LOG=debug cargo run --example weak_reference_demo --features tracing
+cargo run --example weak_reference_demo --features tracing
 
 # Explicit kill scenario tracing
-RUST_LOG=debug cargo run --example kill_demo --features tracing
+cargo run --example kill_demo --features tracing
 
 # Run without tracing to see the difference
 cargo run --example tracing_demo
@@ -186,7 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let actor = MyActor { counter: 0 };
-    let (actor_ref, _handle) = spawn(actor);
+    let (actor_ref, _handle) = spawn::<MyActor>(actor);
 
     // This will generate tracing events when tracing feature is enabled
     let count = actor_ref.ask(Increment).await?;
@@ -203,8 +202,7 @@ The tracing spans are organized to show the complete message flow:
 
 ```
 actor_ask/tell/tell_with_timeout/ask_with_timeout
-├── message processing (via MessageHandler trait)
-│   ├── automatic message type detection
+├── message processing (via the actor's Message<T> impl)
 │   ├── handler method execution
 │   └── reply handling (for ask operations)
 └── timeout handling (if applicable)

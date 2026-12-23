@@ -4,33 +4,33 @@ title rsActor Error Handling Scenarios
 participant "Client" as Client
 participant "ActorRef<T>" as ActorRef
 participant "JoinHandle" as JoinHandle
-participant "Actor" as Actor
+participant "Actor Task" as Actor
 participant "on_start()" as OnStart
 participant "on_idle()" as OnIdle
 participant "on_stop()" as OnStop
 
 == Scenario 1: Initialization Failure ==
-Client -> ActorRef: spawn(invalid_args)
-activate ActorRef
-ActorRef -> OnStart: Call on_start(invalid_args, &actor_ref)
+Client -> Actor: spawn(invalid_args)
+activate Actor
+Actor -> OnStart: Call on_start(invalid_args, &actor_ref)
 activate OnStart
 OnStart -> OnStart: Initialization fails (e.g., DB connection error)
-OnStart --> ActorRef: Err(InitializationError)
+OnStart --> Actor: Err(InitializationError)
 deactivate OnStart
-ActorRef --> JoinHandle: ActorResult::Failed { phase: OnStart, actor: None, error, killed: false }
-deactivate ActorRef
+Actor --> JoinHandle: ActorResult::Failed { failure: ActorFailure::OnStart { error }, killed: false }
+deactivate Actor
 
 note right of JoinHandle
   Initialization Failure:
   - No actor instance created
-  - actor field is None
-  - phase is FailurePhase::OnStart
+  - failure.actor() is None
+  - failure.phase() is FailurePhase::OnStart
   - killed is always false
 end note
 
 Client -> JoinHandle: await join_handle
 activate JoinHandle
-JoinHandle --> Client: ActorResult::Failed { phase: OnStart, actor: None, ... }
+JoinHandle --> Client: ActorResult::Failed { failure: ActorFailure::OnStart { .. }, .. }
 deactivate JoinHandle
 
 == Scenario 2: Runtime Failure in on_idle ==
@@ -44,52 +44,51 @@ deactivate OnIdle
 note over Actor, OnStop
   When on_idle returns an error:
   - on_stop IS called for cleanup
-  - on_stop errors are logged but don't change the result
+  - If on_stop fails too, the failure is OnIdleThenOnStop { actor, error, stop_error }
   - The actor terminates with ActorResult::Failed
 end note
 
-Actor -> OnStop: Call on_stop(&actor_weak, killed) for cleanup
+Actor -> OnStop: Call on_stop(&actor_weak, killed = false) for cleanup
 activate OnStop
-OnStop --> Actor: Returns (logged if error)
+OnStop --> Actor: Ok(())
 deactivate OnStop
 
-Actor --> JoinHandle: ActorResult::Failed { phase: OnIdle, actor: Some(actor), error, killed, .. }
+Actor --> JoinHandle: ActorResult::Failed { failure: ActorFailure::OnIdle { actor, error }, killed: false }
 
 note right of JoinHandle
   Runtime Failure:
   - Actor instance available for inspection
-  - phase is FailurePhase::OnIdle
+  - failure.phase() is FailurePhase::OnIdle
   - on_stop WAS called for cleanup
-  - killed reflects termination state at error time
+  - killed is always false
 end note
 
 == Scenario 3: Cleanup Failure in on_stop ==
 Client -> ActorRef: actor_ref.stop().await
 activate ActorRef
 ActorRef -> Actor: Send StopGracefully message
+deactivate ActorRef
 Actor -> OnStop: Call on_stop(&actor_weak, killed = false)
 activate OnStop
 OnStop -> OnStop: Cleanup fails (e.g., file system error)
 OnStop --> Actor: Err(CleanupError)
 deactivate OnStop
 
-Actor --> JoinHandle: ActorResult::Failed { phase: OnStop, actor: Some(actor), error, killed: false }
-deactivate ActorRef
+Actor --> JoinHandle: ActorResult::Failed { failure: ActorFailure::OnStop { actor, error }, killed: false }
 
 note right of JoinHandle
   Cleanup Failure:
   - Actor instance available
-  - phase is FailurePhase::OnStop
+  - failure.phase() is FailurePhase::OnStop
   - Original termination was graceful
   - killed indicates termination type
 end note
 
 == Scenario 4: Multiple Error Handling ==
-Client -> ActorRef: spawn(args)
-activate ActorRef
+Client -> Actor: spawn(args)
 
 loop Error Recovery Pattern
-    ActorRef -> JoinHandle: await join_handle
+    Client -> JoinHandle: await join_handle
     activate JoinHandle
 
     alt ActorResult::Failed
@@ -100,8 +99,8 @@ loop Error Recovery Pattern
 
         alt FailurePhase::OnStart
             Client -> Client: Fix initialization parameters
-            Client -> ActorRef: spawn(corrected_args) [retry with fixes]
-        else FailurePhase::OnIdle
+            Client -> Actor: spawn(corrected_args) [retry with fixes]
+        else FailurePhase::OnIdle or OnIdleThenOnStop
             Client -> Client: Handle runtime state if available
             note right of Client
               Runtime failures provide actor state:
@@ -109,7 +108,7 @@ loop Error Recovery Pattern
               - Can recover partial work
               - Can implement retry logic
             end note
-            Client -> ActorRef: spawn(args) [optional restart]
+            Client -> Actor: spawn(args) [optional restart]
         else FailurePhase::OnStop
             Client -> Client: Log cleanup failure
             note right of Client
@@ -125,8 +124,6 @@ loop Error Recovery Pattern
         note right of Client: Normal completion - no error handling needed
     end
 end
-
-deactivate ActorRef
 
 == Scenario 5: Message Handling Errors ==
 Client -> ActorRef: actor_ref.ask(problematic_message).await
@@ -149,11 +146,11 @@ alt Handler Returns Error Reply
 else Handler Panics (should be avoided)
     Actor -> Actor: Panic in handler
     note right of Actor
-      Panics in handlers can terminate the actor task
+      A panic in a handler ends the actor task; on_stop is not called
       Use proper error handling instead of panics
     end note
-    Actor --> JoinHandle: Task panic -> ActorResult::Failed
-    ActorRef --> Client: Send error (channel closed)
+    Actor --> JoinHandle: Err(JoinError), no ActorResult
+    ActorRef --> Client: Error::Receive (reply channel dropped)
 end
 
 deactivate ActorRef
@@ -187,7 +184,7 @@ note over Client, OnStop
      - Use Result<T, E> for fallible operations
 
   5. Client Code:
-     - Always check ActorResult from join handles
+     - Always check the result of join handles (ActorResult or JoinError)
      - Implement retry logic for recoverable failures
      - Extract and use actor state when available
 end note

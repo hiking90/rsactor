@@ -82,7 +82,7 @@
 //! ## Message Handlers Attribute Macro
 //!
 //! The `#[message_handlers]` attribute macro combined with `#[handler]` method attributes
-//! provides an automated way to generate Message trait implementations and register message handlers.
+//! provides an automated way to generate Message trait implementations.
 //!
 //! ### Usage
 //!
@@ -132,7 +132,7 @@
 //!
 //! - A crate that reaches rsactor only through a facade crate's re-export
 //!   (`use facade::rsactor;`) or a `use … as rsactor` alias fails to compile
-//!   with "could not find `rsactor`". Add `rsactor` to its own `[dependencies]`.
+//!   with E0433 (`rsactor` not found). Add `rsactor` to its own `[dependencies]`.
 //! - A renamed dependency (`actors = { package = "rsactor", … }`) can instead
 //!   declare `extern crate actors as rsactor;` at the crate root.
 //!
@@ -141,6 +141,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
+use syn::punctuated::Punctuated;
 use syn::{
     parse_macro_input, Data, DeriveInput, FnArg, ImplItem, ImplItemFn, ItemImpl, PatType,
     ReceiverKind, ReturnType, Type,
@@ -203,13 +204,11 @@ use syn::{
 /// - Leaves `MAILBOX_CAPACITY` at its `None` default, so a derived actor takes
 ///   the process-wide default capacity. To declare a capacity on the type,
 ///   implement `Actor` manually and set the constant there
-/// - Emits `::rsactor::…` paths, so the using crate must have `rsactor` in its
-///   extern prelude under that name. A crate that reaches rsactor only through
-///   a facade crate's re-export or a `use … as rsactor` alias fails with "could
-///   not find `rsactor`"; add `rsactor` to its own `[dependencies]`. A renamed
-///   dependency (`actors = { package = "rsactor", … }`) can instead declare
-///   `extern crate actors as rsactor;` at the crate root. There is no option to
-///   override the path
+/// - Copies no lint attributes to the generated impl, with one exception: a type
+///   with `#[deprecated]` or `#[allow(deprecated)]` gets an impl with
+///   `#[allow(deprecated)]`
+/// - Emits `::rsactor::…` paths; see [Crate Path](crate#crate-path) for what
+///   that requires of the using crate
 #[proc_macro_derive(Actor)]
 pub fn derive_actor(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -230,8 +229,11 @@ fn derive_actor_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
     // Check if it's a struct or enum
     match &input.data {
         Data::Struct(_) | Data::Enum(_) => {
+            let allow_deprecated = allow_deprecated_if_asked(&input.attrs);
+
             // Generate the Actor implementation with proper generic support
             let expanded = quote! {
+                #allow_deprecated
                 impl #impl_generics ::rsactor::Actor for #name #ty_generics #where_clause {
                     type Args = Self;
                     type Error = ::core::convert::Infallible;
@@ -241,11 +243,15 @@ fn derive_actor_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
                     // awaits, and an `async fn` here trips
                     // `clippy::unused_async_trait_impl` at the user's
                     // `#[derive(Actor)]`, where it cannot be fixed.
+                    //
+                    // `Self` and `Infallible` rather than `Self::Args` and
+                    // `Self::Error`, which are ambiguous on an enum that has
+                    // a variant of that name.
                     fn on_start(
-                        args: Self::Args,
+                        args: Self,
                         _actor_ref: &::rsactor::ActorRef<Self>,
                     ) -> impl ::core::future::Future<
-                        Output = ::core::result::Result<Self, Self::Error>,
+                        Output = ::core::result::Result<Self, ::core::convert::Infallible>,
                     > + ::core::marker::Send {
                         ::core::future::ready(::core::result::Result::Ok(args))
                     }
@@ -304,10 +310,13 @@ fn derive_actor_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
 ///
 /// This will automatically generate:
 /// - The `Message<MessageType>` trait implementations for each handler method
+/// - For a handler that returns a `Result`, an `on_tell_result` override that
+///   logs the error; see [Error logging](#error-logging)
 ///
 /// # Requirements
 ///
-/// Each method marked with `#[handler]` must follow this signature pattern:
+/// Each method marked with `#[handler]` carries that attribute once and must
+/// follow this signature pattern:
 /// - Must be an `async fn`
 /// - First parameter: `&mut self`
 /// - Second parameter: `msg: MessageType` (where MessageType is the message struct)
@@ -315,6 +324,7 @@ fn derive_actor_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
 /// - Return type: the reply type for the message
 /// - No type or const generic parameters on the method itself
 /// - No `impl Trait` in the message or return type
+/// - The error type of a logged `Result` implements `Display`
 ///
 /// A `#[cfg(...)]` on a handler method is copied onto its generated
 /// `Message` impl, so a feature-gated handler is removed together with its impl.
@@ -323,6 +333,22 @@ fn derive_actor_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
 ///
 /// `#[message_handlers]` itself takes no arguments; options belong on
 /// `#[handler(...)]`.
+///
+/// # Error logging
+///
+/// When a handler's return type is written as `Result<...>` (any path whose last
+/// segment is `Result`), an `Err` it returns for a `tell` is logged at ERROR
+/// level. This requires the error type to implement `Display`; otherwise the
+/// `#[message_handlers]` line fails with E0277. A type in parentheses, or passed
+/// on by a `macro_rules!` macro as `$ret:ty`, is recognized too. The macro goes
+/// by the name alone: another type called `Result` fails with E0308 on that
+/// line. Mark such a handler `#[handler(no_log)]`.
+///
+/// - `#[handler(result)]` does the same for a `Result` the macro cannot
+///   recognize by name, such as a type alias (`MyResult`).
+/// - `#[handler(no_log)]` turns the logging, and the `Display` requirement, off.
+///
+/// See `rsactor::Message::on_tell_result`.
 ///
 /// # Clippy
 ///
@@ -333,7 +359,9 @@ fn derive_actor_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
 /// block are untouched, and a plain `rustc` build never sees the attribute.
 ///
 /// - A crate with `#![forbid(clippy::unused_async)]` gets E0453 on such a
-///   handler under clippy, in place of the lint error it got before.
+///   handler under clippy. That includes a handler clippy itself does not
+///   report, such as one that awaits only inside a macro call
+///   (`tokio::join!`).
 /// - An `await` that appears only inside a nested `async` block or closure
 ///   counts as an `await` for the macro but not for clippy; that handler keeps
 ///   the warning.
@@ -344,30 +372,20 @@ fn derive_actor_impl(input: DeriveInput) -> syn::Result<TokenStream2> {
 ///   lint, so naming it would warn there. Until clippy is fixed, allow it in
 ///   the crate: `#![allow(clippy::unused_async_trait_impl)]`.
 ///
+/// # Deprecated items
+///
+/// A generated impl names the message type and calls the method outside the
+/// user's code, so rustc's `deprecated` lint checks it separately. The macro adds
+/// `#[allow(deprecated)]` to the impl if the method or the impl block carries
+/// `#[deprecated]` or `#[allow(deprecated)]`, also as part of a lint list. It
+/// does not act on `#[expect(deprecated)]`, nor on either attribute inside a
+/// method's `#[cfg_attr(...)]`. For any other handler it adds nothing, so a
+/// crate can use `#![forbid(deprecated)]`.
+///
 /// # Crate Path
 ///
-/// The generated impls use `::rsactor::…` paths, so the using crate must have
-/// `rsactor` in its extern prelude under that name. A crate that reaches
-/// rsactor only through a facade crate's re-export or a `use … as rsactor`
-/// alias fails with "could not find `rsactor`"; add `rsactor` to its own
-/// `[dependencies]`. A renamed dependency
-/// (`actors = { package = "rsactor", … }`) can instead declare
-/// `extern crate actors as rsactor;` at the crate root. There is no option to
-/// override the path.
-///
-/// # Error Messages
-///
-/// The macro provides detailed error messages for common mistakes:
-/// - Wrong parameter count
-/// - Missing `async` keyword
-/// - Incorrect parameter types
-/// - Invalid `#[handler]` attribute usage
-///
-/// # Benefits
-///
-/// - No need to manually implement `Message<T>` trait for each message type
-/// - Reduces boilerplate code and potential for errors
-/// - Only processes methods marked with `#[handler]`, leaving other methods unchanged
+/// The generated impls use `::rsactor::…` paths; see
+/// [Crate Path](crate#crate-path) for what that requires of the using crate.
 #[proc_macro_attribute]
 pub fn message_handlers(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !attr.is_empty() {
@@ -393,7 +411,7 @@ fn message_impl(mut input: ItemImpl) -> syn::Result<TokenStream2> {
     let actor_type = &input.self_ty;
     let generics = &input.generics;
 
-    let message_impls = process_handler_methods(&input.items, actor_type, generics)?;
+    let message_impls = process_handler_methods(&input.items, &input.attrs, actor_type, generics)?;
 
     // Remove `#[handler]` attributes from the impl block for clean output
     clean_handler_attributes(&mut input.items);
@@ -462,8 +480,10 @@ fn parse_handler_options(attr: &syn::Attribute) -> syn::Result<HandlerOptions> {
 ///
 /// Note: only compares the last path segment's ident, so a user-defined type named
 /// `Result` will produce a false positive. Use `#[handler(no_log)]` to suppress.
+///
+/// Looks through the groups that [`peel_groups`] removes.
 fn is_result_type(ty: &syn::Type) -> bool {
-    match ty {
+    match peel_groups(ty) {
         syn::Type::Path(type_path) => type_path
             .path
             .segments
@@ -474,8 +494,19 @@ fn is_result_type(ty: &syn::Type) -> bool {
     }
 }
 
+/// Removes parentheses around a type, and the invisible group that surrounds one
+/// passed on by a `macro_rules!` macro as a `$name:ty` fragment.
+fn peel_groups(ty: &syn::Type) -> &syn::Type {
+    match ty {
+        syn::Type::Group(group) => peel_groups(&group.elem),
+        syn::Type::Paren(paren) => peel_groups(&paren.elem),
+        _ => ty,
+    }
+}
+
 fn process_handler_methods(
     items: &[ImplItem],
+    block_attrs: &[syn::Attribute],
     actor_type: &Type,
     generics: &syn::Generics,
 ) -> syn::Result<Vec<TokenStream2>> {
@@ -483,20 +514,48 @@ fn process_handler_methods(
 
     for item in items {
         if let ImplItem::Fn(method) = item {
-            let handler_attr = method
+            let mut handler_attrs = method
                 .attrs
                 .iter()
-                .find(|attr| attr.path().is_ident("handler"));
+                .filter(|attr| attr.path().is_ident("handler"));
 
-            if let Some(attr) = handler_attr {
+            if let Some(attr) = handler_attrs.next() {
+                if let Some(duplicate) = handler_attrs.next() {
+                    return Err(syn::Error::new_spanned(
+                        duplicate,
+                        "duplicate `#[handler]` attribute",
+                    ));
+                }
                 let options = parse_handler_options(attr)?;
                 let impl_tokens = generate_message_impl(method, actor_type, generics, &options)?;
-                message_impls.push(impl_tokens);
+                let allow_deprecated =
+                    allow_deprecated_if_asked(block_attrs.iter().chain(&method.attrs));
+                message_impls.push(quote! { #allow_deprecated #impl_tokens });
             }
         }
     }
 
     Ok(message_impls)
+}
+
+/// `#[allow(deprecated)]` for a generated impl, if one of the user's attributes
+/// on the item it comes from is `#[deprecated]` or allows that lint.
+///
+/// The impl names the user's types and methods outside that item, so the lint
+/// fires again there, out of reach of the user's own `allow`. An unconditional
+/// `allow` would be a hard error (E0453) in a crate that forbids the lint; there
+/// an item with one of these attributes does not compile without it either.
+fn allow_deprecated_if_asked<'a>(
+    attrs: impl IntoIterator<Item = &'a syn::Attribute>,
+) -> Option<TokenStream2> {
+    let asked = attrs.into_iter().any(|attr| {
+        attr.path().is_ident("deprecated")
+            || attr.path().is_ident("allow")
+                && attr
+                    .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+                    .is_ok_and(|lints| lints.iter().any(|lint| lint.path().is_ident("deprecated")))
+    });
+    asked.then(|| quote! { #[allow(deprecated)] })
 }
 
 /// Strips `#[handler]` from every method and, on a handler whose body has no
@@ -512,7 +571,9 @@ fn process_handler_methods(
 ///
 /// The token test is coarser than the lint. An `await` that sits only inside a
 /// nested `async` block or closure counts here but not for clippy, so such a
-/// handler still gets the warning.
+/// handler still gets the warning. Conversely, a body that awaits only inside a
+/// macro call (`tokio::join!`) has no `await` token here, so it gets an `allow`
+/// it does not need.
 fn clean_handler_attributes(items: &mut [ImplItem]) {
     for item in items {
         if let ImplItem::Fn(method) = item {
@@ -629,12 +690,12 @@ fn generate_message_impl(
     // Validate third parameter (&ActorRef<Self>)
     let third_param_valid = match &inputs[2] {
         FnArg::Typed(PatType { ty, .. }) => {
-            match ty.as_ref() {
+            match peel_groups(ty) {
                 // A shared reference whose path ends in `ActorRef`; the
                 // generated call passes `&ActorRef<Self>`, so `&mut` cannot
                 // match.
                 Type::Reference(type_ref) if type_ref.mutability.is_none() => {
-                    if let Type::Path(type_path) = type_ref.elem.as_ref() {
+                    if let Type::Path(type_path) = peel_groups(&type_ref.elem) {
                         type_path
                             .path
                             .segments
@@ -732,9 +793,13 @@ fn generate_message_impl(
 
     let (impl_generics, _ty_generics, where_clause) = generics.split_for_impl();
 
+    // Not `Self::Reply`, which is ambiguous on an enum actor that has a `Reply`
+    // variant.
+    let reply_type = quote! { <Self as ::rsactor::Message<#message_type>>::Reply };
+
     let on_tell_result_impl = if should_generate_on_tell_result {
         quote! {
-            fn on_tell_result(result: &Self::Reply, actor_ref: &::rsactor::ActorRef<Self>) {
+            fn on_tell_result(result: &#reply_type, actor_ref: &::rsactor::ActorRef<Self>) {
                 if let ::core::result::Result::Err(e) = result {
                     ::rsactor::__log_handler_error(
                         &actor_ref.identity(),
@@ -766,7 +831,7 @@ fn generate_message_impl(
                 &mut self,
                 msg: #message_type,
                 actor_ref: &::rsactor::ActorRef<Self>,
-            ) -> Self::Reply {
+            ) -> #reply_type {
                 self.#method_name(msg, actor_ref).await
             }
 

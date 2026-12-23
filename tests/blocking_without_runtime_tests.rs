@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use rsactor::{spawn, Actor, ActorRef, Message};
+use rsactor::{spawn, spawn_with_options, Actor, ActorRef, Message, SpawnOptions};
 
 // Test Actor for runtime-less environment tests
 struct RuntimelessTestActor {
@@ -392,7 +392,7 @@ async fn test_blocking_tell_timeout_on_stopped_actor() {
 
 // The following tests cover the `async fn -> sync fn -> blocking_*` bridge.
 // On a multi-thread runtime the blocking_* APIs detect the current runtime
-// and use `block_in_place` + `Handle::block_on` to reuse it. Before that
+// and wait on the calling thread inside `block_in_place`. Before that
 // change, calling `blocking_tell(_, None)` directly from an async context
 // would panic because tokio's `blocking_send` rejects async contexts.
 
@@ -438,6 +438,273 @@ async fn test_blocking_ask_from_async_multi_thread_context() {
 
     actor_ref.stop().await;
     handle.await.expect("Actor task failed");
+}
+
+// A deadline on the fast path is kept by the calling thread, not by the caller's
+// runtime. The next tests take that runtime out of service in three ways.
+
+/// Never returns.
+struct StallMsg;
+
+impl Message<StallMsg> for RuntimelessTestActor {
+    type Reply = ();
+    async fn handle(&mut self, _: StallMsg, _: &ActorRef<Self>) -> Self::Reply {
+        std::future::pending().await
+    }
+}
+
+/// Spawns an actor that stays in its handler with both of its queues full.
+fn spawn_stalled(runtime: &tokio::runtime::Runtime) -> ActorRef<RuntimelessTestActor> {
+    runtime.block_on(async {
+        let opts = SpawnOptions::new().mailbox_capacity(1).with_priority();
+        let (actor_ref, _handle) = spawn_with_options::<RuntimelessTestActor>(0, opts);
+        actor_ref.tell(StallMsg).await.unwrap();
+        // Admitted once the actor has taken the first message.
+        actor_ref.tell(IncrementMsg(1)).await.unwrap();
+        actor_ref
+            .blocking_tell_priority(IncrementMsg(1), Duration::ZERO)
+            .unwrap();
+        actor_ref
+    })
+}
+
+type BoundedCall = fn(&ActorRef<RuntimelessTestActor>, Duration) -> rsactor::Result<()>;
+
+const BOUNDED_CALLS: [(&str, BoundedCall); 4] = [
+    ("blocking_tell", |actor_ref, timeout| {
+        actor_ref.blocking_tell(IncrementMsg(1), Some(timeout))
+    }),
+    ("blocking_ask", |actor_ref, timeout| {
+        actor_ref
+            .blocking_ask(GetCounterMsg, Some(timeout))
+            .map(drop)
+    }),
+    ("blocking_tell_priority", |actor_ref, timeout| {
+        actor_ref.blocking_tell_priority(IncrementMsg(1), timeout)
+    }),
+    ("blocking_ask_priority", |actor_ref, timeout| {
+        actor_ref
+            .blocking_ask_priority(GetCounterMsg, timeout)
+            .map(drop)
+    }),
+];
+
+/// With more calls blocked than the runtime has threads, nothing runs on it.
+#[test]
+fn test_deadline_passes_when_blocked_calls_use_up_the_runtime() {
+    const CALLS: usize = 8;
+
+    for (name, call) in BOUNDED_CALLS {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let actor_ref = spawn_stalled(&runtime);
+        let (done, finished) = std::sync::mpsc::channel();
+        for _ in 0..CALLS {
+            let (actor_ref, done) = (actor_ref.clone(), done.clone());
+            runtime.spawn(async move {
+                let _ = done.send(call(&actor_ref, Duration::from_millis(50)));
+            });
+        }
+        let results: Vec<_> = (0..CALLS)
+            .map_while(|_| finished.recv_timeout(Duration::from_secs(10)).ok())
+            .collect();
+        // Before the assertions: dropping a runtime that stands still blocks.
+        runtime.shutdown_background();
+
+        assert_eq!(results.len(), CALLS, "{name}: calls did not return");
+        for result in results {
+            assert!(
+                matches!(result, Err(rsactor::Error::Timeout { .. })),
+                "{name}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_deadline_passes_in_a_runtime_without_time_driver() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    let actor_ref = spawn_stalled(&runtime);
+    for (name, call) in BOUNDED_CALLS {
+        let result = runtime.block_on(async { call(&actor_ref, Duration::from_millis(50)) });
+        assert!(
+            matches!(result, Err(rsactor::Error::Timeout { .. })),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_deadline_passes_when_the_callers_runtime_shuts_down() {
+    let multi_thread = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    };
+    let runtime = multi_thread();
+    let actor_ref = spawn_stalled(&runtime);
+    for (name, call) in BOUNDED_CALLS {
+        let callers = multi_thread();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let actor_ref = actor_ref.clone();
+        callers.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = done.send(call(&actor_ref, Duration::from_millis(500)));
+        });
+        has_started.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50)); // lets the call begin to wait
+        callers.shutdown_background();
+
+        // Disconnected if the call panicked.
+        let result = finished.recv_timeout(Duration::from_secs(10));
+        assert!(
+            matches!(result, Ok(Err(rsactor::Error::Timeout { .. }))),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+/// A `LocalSet` gives its task a coop budget for each poll, and `block_in_place`
+/// does not suspend it on a thread that has only entered the runtime. The task does
+/// not yield here, so calls that used that budget would soon have none left.
+#[test]
+fn test_deadline_calls_do_not_use_up_the_callers_coop_budget() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (actor_ref, _handle) = runtime.block_on(async { spawn::<RuntimelessTestActor>(7) });
+
+    let _context = runtime.enter();
+    let tasks = tokio::task::LocalSet::new();
+    let calls = tasks.spawn_local(async move {
+        for i in 0..100 {
+            let reply = actor_ref.blocking_ask(GetCounterMsg, Some(Duration::from_secs(5)));
+            assert!(matches!(reply, Ok(7)), "call {i}: {reply:?}");
+        }
+    });
+    futures::executor::block_on(tasks);
+    futures::executor::block_on(calls).unwrap();
+}
+
+/// Its `Drop` spawns a task that reports to the test.
+struct SpawnsOnDrop(std::sync::mpsc::Sender<()>);
+
+impl Drop for SpawnsOnDrop {
+    fn drop(&mut self) {
+        let task_ran = self.0.clone();
+        tokio::spawn(async move { task_ran.send(()) });
+    }
+}
+
+impl Message<SpawnsOnDrop> for RuntimelessTestActor {
+    type Reply = ();
+    async fn handle(&mut self, _: SpawnsOnDrop, _: &ActorRef<Self>) -> Self::Reply {}
+}
+
+/// A message that is not delivered is dropped where its `Drop` reaches the
+/// caller's runtime.
+#[test]
+fn test_undelivered_message_is_dropped_in_the_callers_runtime() {
+    type Call = fn(&ActorRef<RuntimelessTestActor>, SpawnsOnDrop, Duration) -> rsactor::Result<()>;
+    let calls: [(&str, Call); 4] = [
+        ("blocking_tell", |actor_ref, msg, timeout| {
+            actor_ref.blocking_tell(msg, Some(timeout))
+        }),
+        ("blocking_ask", |actor_ref, msg, timeout| {
+            actor_ref.blocking_ask(msg, Some(timeout))
+        }),
+        ("blocking_tell_priority", |actor_ref, msg, timeout| {
+            actor_ref.blocking_tell_priority(msg, timeout)
+        }),
+        ("blocking_ask_priority", |actor_ref, msg, timeout| {
+            actor_ref.blocking_ask_priority(msg, timeout)
+        }),
+    ];
+
+    let callers = tokio::runtime::Runtime::new().unwrap();
+    for (name, call) in calls {
+        for mailbox_closes in [false, true] {
+            let actors = tokio::runtime::Runtime::new().unwrap();
+            let actor_ref = spawn_stalled(&actors);
+            let (task_ran, reported) = std::sync::mpsc::channel();
+            let timeout = Duration::from_millis(if mailbox_closes { 10_000 } else { 50 });
+            let result =
+                callers.spawn(async move { call(&actor_ref, SpawnsOnDrop(task_ran), timeout) });
+            if mailbox_closes {
+                std::thread::sleep(Duration::from_millis(50)); // lets the call begin to wait
+                actors.shutdown_background();
+            }
+
+            let result = callers.block_on(result).expect("the call panicked");
+            match result {
+                Err(rsactor::Error::Send { .. }) if mailbox_closes => {}
+                Err(rsactor::Error::Timeout { .. }) if !mailbox_closes => {}
+                other => panic!("{name}, mailbox closes: {mailbox_closes}: {other:?}"),
+            }
+            assert_eq!(
+                reported.recv_timeout(Duration::from_secs(10)),
+                Ok(()),
+                "{name}, mailbox closes: {mailbox_closes}: the task did not run"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The span has to reach the thread that a call outside a runtime waits on.
+#[test]
+fn test_dead_letter_is_recorded_in_the_callers_span() {
+    // Global, because a scoped subscriber does not reach that thread. Records of
+    // the other tests are not in a `caller` span.
+    let log = LogBuffer::default();
+    let writer = log.clone();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .init();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let actor_ref = spawn_stalled(&runtime);
+    for (name, call) in BOUNDED_CALLS {
+        for in_runtime in [false, true] {
+            let _context = in_runtime.then(|| runtime.enter());
+            let result = tracing::info_span!("caller", name, in_runtime)
+                .in_scope(|| call(&actor_ref, Duration::from_millis(50)));
+            assert!(
+                matches!(result, Err(rsactor::Error::Timeout { .. })),
+                "{name}: {result:?}"
+            );
+
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let span = format!("caller{{name={name:?} in_runtime={in_runtime}}}");
+            let dead_letters: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("Dead letter") && line.contains(&span))
+                .collect();
+            assert_eq!(dead_letters.len(), 1, "{span}: {log}");
+            assert_eq!(dead_letters[0].matches("caller{").count(), 1, "{log}");
+            assert!(
+                dead_letters[0].contains("dead_letter.reason=timeout"),
+                "{log}"
+            );
+        }
+    }
 }
 
 // On a current_thread runtime, the block_in_place fast path is NOT eligible

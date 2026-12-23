@@ -312,6 +312,52 @@ async fn test_derive_actor_enum_completed_variant() {
     actor_ref.stop().await;
 }
 
+// An enum whose variants share their names with the traits' associated types.
+// `Self::Error`, `Self::Args` or `Self::Reply` in the generated code would be
+// ambiguous here and fail to compile.
+#[derive(Actor)]
+enum AssociatedTypeNamesActor {
+    Args,
+    Error(String),
+    Reply,
+}
+
+struct Advance;
+
+#[message_handlers]
+impl AssociatedTypeNamesActor {
+    // The `Result` return type also makes the macro generate `on_tell_result`.
+    #[handler]
+    async fn handle_advance(
+        &mut self,
+        _: Advance,
+        _: &ActorRef<Self>,
+    ) -> Result<&'static str, String> {
+        let (next, reply) = match self {
+            Self::Args => (Self::Reply, Ok("args")),
+            Self::Reply => (Self::Error("done".to_string()), Ok("reply")),
+            Self::Error(reason) => return Err(reason.clone()),
+        };
+        *self = next;
+        reply
+    }
+}
+
+#[tokio::test]
+async fn test_enum_variants_named_like_associated_types() {
+    let (actor_ref, _join_handle) =
+        spawn::<AssociatedTypeNamesActor>(AssociatedTypeNamesActor::Args);
+
+    assert_eq!(actor_ref.ask(Advance).await.unwrap(), Ok("args"));
+    assert_eq!(actor_ref.ask(Advance).await.unwrap(), Ok("reply"));
+    assert_eq!(
+        actor_ref.ask(Advance).await.unwrap(),
+        Err("done".to_string())
+    );
+
+    actor_ref.stop().await;
+}
+
 // Test with a simple enum without data
 #[derive(Actor, Debug, Clone, PartialEq)]
 enum DirectionActor {
@@ -1442,4 +1488,113 @@ async fn test_mixed_handler_patterns() {
     assert_eq!(result, 0);
 
     actor_ref.stop().await;
+}
+
+// =============================================================================
+// The `deprecated` lint on generated impls
+//
+// A generated impl names the user's types and methods outside the item that
+// carries the user's lint attributes. The two modules only have to compile.
+// =============================================================================
+
+/// Each item is deprecated or allows the lint, so the impls generated from it
+/// must not report it either.
+mod deprecated_is_allowed_where_the_user_allows_it {
+    #![deny(deprecated)]
+    #![allow(dead_code)]
+
+    use rsactor::{message_handlers, Actor, ActorRef};
+
+    #[deprecated]
+    pub struct OldMessage;
+
+    #[deprecated]
+    pub trait OldTrait {}
+
+    pub struct Ping;
+
+    #[deprecated]
+    #[derive(Actor)]
+    pub struct DeprecatedActor;
+
+    #[derive(Actor)]
+    #[allow(unused, deprecated, reason = "still supported")]
+    pub struct AllowedInALintList<T: OldTrait + Send + 'static>(T);
+
+    #[derive(Actor)]
+    pub struct OnTheMethod;
+
+    #[message_handlers]
+    impl OnTheMethod {
+        #[handler]
+        #[allow(deprecated)]
+        async fn old_message(&mut self, _: OldMessage, _: &ActorRef<Self>) {}
+
+        #[handler]
+        #[deprecated = "use something else"]
+        async fn old_method(&mut self, _: Ping, _: &ActorRef<Self>) {}
+    }
+
+    #[derive(Actor)]
+    pub struct OnTheBlock;
+
+    #[allow(deprecated)]
+    #[message_handlers]
+    impl OnTheBlock {
+        #[handler]
+        async fn old_message(&mut self, _: OldMessage, _: &ActorRef<Self>) {}
+    }
+}
+
+/// No item asks for the allowance, so the macros must not generate it: under
+/// `forbid` it is a hard error (E0453).
+mod deprecated_can_be_forbidden {
+    #![forbid(deprecated)]
+    #![allow(dead_code)]
+
+    use rsactor::{message_handlers, Actor, ActorRef};
+
+    pub struct Ping;
+
+    #[derive(Actor)]
+    #[allow(unused)]
+    pub struct MyActor;
+
+    #[message_handlers]
+    #[allow(unused)]
+    impl MyActor {
+        #[handler]
+        #[allow(unused)]
+        async fn ping(&mut self, _: Ping, _: &ActorRef<Self>) {}
+    }
+}
+
+/// `#[handler]` checks the type of the third parameter. It has to recognize it
+/// also when a `macro_rules!` macro passes it on, wholly or in part. The module
+/// only has to compile.
+mod actor_ref_parameter_from_a_macro_fragment {
+    #![allow(dead_code)]
+
+    use rsactor::{message_handlers, Actor, ActorRef};
+
+    pub struct Whole;
+    pub struct Referent;
+
+    #[derive(Actor)]
+    pub struct MyActor;
+
+    macro_rules! handlers_taking {
+        ($reference:ty, $referent:ty) => {
+            #[message_handlers]
+            impl MyActor {
+                #[handler]
+                async fn whole(&mut self, _: Whole, _: $reference) {}
+
+                #[handler]
+                async fn referent(&mut self, _: Referent, _: &$referent) {}
+            }
+        };
+    }
+
+    handlers_taking!(&ActorRef<Self>, ActorRef<Self>);
 }

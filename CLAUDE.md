@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `cargo test` - Run all tests (unit and integration)
 - `cargo test --all-features` - Run tests with all features enabled
 - `cargo test --example <name>` - Test a specific example
-- `RUST_LOG=debug cargo run --example <name> --features tracing` - Run example with tracing enabled
+- `cargo run --example <name> --features tracing` - Run example with tracing enabled
 
 ### Code Quality
 - `cargo fmt` - Format all code

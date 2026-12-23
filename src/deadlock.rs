@@ -14,9 +14,12 @@
 //!
 //! # Edge removal — two cooperating sides
 //!
-//! An edge `A -> B` means "A's handler cannot make progress until B replies".
-//! That statement stops being true the moment B *sends* the reply, not when A's
-//! task is next polled. Removing the edge only from the caller side (when the
+//! An edge `A -> B` means that A has an outstanding `ask` to B. The detector
+//! treats A as blocked until that `ask` ends, even if A's handler could go on
+//! without the reply (an `ask` raced in a `select!`).
+//!
+//! The `ask` ends the moment B *sends* the reply, not when A's task is next
+//! polled. Removing the edge only from the caller side (when the
 //! ask future resumes and drops its guard) leaves a stale-edge window between
 //! reply-send and caller-resume; if B's next handler asks A inside that window,
 //! the stale edge closes a phantom cycle and the detector panics on a perfectly
@@ -140,9 +143,9 @@ impl Drop for WaitForGuard {
 
 /// Callee-side handle to a wait-for edge, carried inside the ask envelope.
 /// Dropping it removes the edge — the runtime lets it fall out of scope as
-/// soon as the reply has been sent. If the envelope is dropped unprocessed
-/// (actor killed before reaching it), the drop is equally correct: the reply
-/// channel closes at the same time, so the caller is no longer waiting.
+/// soon as the reply has been sent. If the envelope is dropped unprocessed, the
+/// drop is equally correct: either the caller has given up, or the actor has
+/// stopped and asks nobody any more, so no cycle can lead through the edge.
 pub(crate) struct AskEdgeToken {
     edge: Arc<AskEdge>,
 }
@@ -185,7 +188,8 @@ fn remove_edge(graph: &mut HashMap<u64, Vec<Identity>>, caller: u64, callee_id: 
 /// [`ActorRef::blocking_ask`](crate::ActorRef::blocking_ask) itself recommends),
 /// and any hand-rolled thread. In all of them [`CURRENT_ACTOR`] is unset, so
 /// even an `ask` an actor makes to *itself* from there hangs silently instead of
-/// panicking.
+/// panicking if the handler waits for that task or thread. (If the handler does
+/// not wait, there is no cycle and the `ask` completes.)
 ///
 /// Such an `ask` is left untracked, which is a known **detection blind spot**,
 /// not a proof that no cycle exists. See `docs/deadlock_detection.md`

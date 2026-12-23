@@ -28,11 +28,11 @@
 //! same event also reaches a [`log`](https://crates.io/crates/log) logger:
 //!
 //! ```text
-//! WARN dead_letter: Dead letter: message could not be delivered
+//! WARN rsactor::dead_letter: Dead letter: message could not be delivered
 //!   actor.id=42
-//!   actor.type_name="MyActor"
-//!   message.type_name="PingMessage"
-//!   dead_letter.reason="actor stopped"
+//!   actor.type_name="my_crate::MyActor"
+//!   message.type_name="my_crate::PingMessage"
+//!   dead_letter.reason=actor stopped
 //!   dead_letter.operation="tell"
 //! ```
 //!
@@ -42,7 +42,7 @@
 //!
 //! | Scenario | Overhead |
 //! |----------|----------|
-//! | Successful message delivery (hot path) | **Zero** - no code executes |
+//! | Successful message delivery (hot path) | No recording code; each send checks once whether the queue is closed |
 //! | Dead letter, no tracing subscriber | ~5-50 ns (fast check + early return) |
 //! | Dead letter, subscriber active | ~1-10 μs (logging + serialization) |
 //! | Dead letter, `log` feature, no dispatcher ever set, logger installed | ~1-10 μs (the early return above is replaced by formatting a `log` record) |
@@ -117,11 +117,12 @@ static DEAD_LETTER_COUNT: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeadLetterReason {
-    /// Actor's mailbox channel was closed.
+    /// The channel the message was sent to was closed.
     ///
     /// This occurs when attempting to send a message to an actor that is no longer
-    /// running. The actor may have stopped normally via [`ActorRef::stop`](crate::ActorRef::stop) or
-    /// terminated abnormally.
+    /// running, or a priority message to an actor that is stopping gracefully (its
+    /// priority channel closes before `on_stop` runs). The actor may have stopped
+    /// normally via [`ActorRef::stop`](crate::ActorRef::stop) or terminated abnormally.
     ActorStopped,
 
     /// A send or ask operation exceeded its timeout.
@@ -144,17 +145,20 @@ pub enum DeadLetterReason {
 
     /// The reply channel was dropped before a response could be sent.
     ///
-    /// When using [`ActorRef::ask`](crate::ActorRef::ask), the handler may fail or the message processing
-    /// may be interrupted before sending a reply.
+    /// For an [`ActorRef::ask`](crate::ActorRef::ask) variant: the handler panicked, or the
+    /// actor stopped, was killed or was cancelled before it replied. A handler
+    /// that returns `Err` has replied and is not recorded.
     ReplyDropped,
 
     /// The message was accepted into the actor's mailbox but the actor
     /// terminated before processing it.
     ///
     /// This covers messages still queued when the actor was killed, and
-    /// messages admitted after a graceful stop signal (which the actor does
-    /// not process). Only `tell` envelopes, and `ask` envelopes whose caller
-    /// has already given up (reply receiver closed), are recorded here. An
+    /// messages admitted to the regular mailbox after a graceful stop signal
+    /// (which the actor does not process; a priority message accepted before the
+    /// actor dequeues the signal still is). Only `tell` envelopes, and `ask`
+    /// envelopes whose caller has already given up (reply receiver closed), are
+    /// recorded here. An
     /// `ask` whose caller is still waiting is not: dropping its reply channel
     /// wakes the caller, which records [`ReplyDropped`](Self::ReplyDropped)
     /// instead.
@@ -163,21 +167,24 @@ pub enum DeadLetterReason {
     /// receiver-side record is the only trace of the loss. An `ask` that
     /// timed out after admission (`ask_with_timeout`) already carries a
     /// caller-side [`Timeout`](Self::Timeout) record, so the same message is
-    /// recorded twice. Recording is best-effort: a send racing the final
-    /// shutdown drain can still slip through unrecorded.
+    /// recorded twice.
+    ///
+    /// A send racing the actor's shutdown can be accepted after the final
+    /// drain. The sending call then discards and records the message itself, so
+    /// this record can appear after the actor's `JoinHandle` has resolved.
     DiscardedAtShutdown,
 
     /// A `blocking_*` call could not start the dedicated thread or temporary
     /// Tokio runtime it needs, so the message was dropped before reaching the
     /// mailbox.
     ///
-    /// Only the slow path of `blocking_tell` / `blocking_tell_priority` (full
-    /// mailbox or priority slot, with a timeout) and of `blocking_ask` (with a
-    /// timeout) / `blocking_ask_priority`, called outside a multi-thread
-    /// runtime, uses such a thread. Spawning it fails when the process hits
-    /// its thread limit (`EAGAIN`) or cannot allocate the thread's stack. The
-    /// caller receives [`Error::Runtime`](crate::Error::Runtime) carrying the
-    /// underlying [`std::io::Error`].
+    /// Only a call with a timeout, made outside a multi-thread runtime, uses them:
+    /// `blocking_tell` / `blocking_tell_priority` with a full mailbox or priority
+    /// slot, and `blocking_ask` / `blocking_ask_priority`. Spawning the thread
+    /// fails when the process hits its thread limit (`EAGAIN`) or cannot allocate
+    /// the thread's stack. The caller receives
+    /// [`Error::Runtime`](crate::Error::Runtime) carrying the underlying
+    /// [`std::io::Error`].
     RuntimeUnavailable,
 }
 
@@ -222,11 +229,13 @@ impl std::fmt::Display for DeadLetterReason {
 ///   no separate label — they aggregate under their base operation
 ///   (`tell_with_timeout` records [`Operation::Tell`](crate::Operation::Tell)),
 ///   because the deadline is a parameter of the same API, not a different one.
+///   `ask_join` sends through `ask` and is recorded as `"ask"`.
 ///
 ///   **Receiver-side [`DeadLetterReason::DiscardedAtShutdown`] records are the
-///   exception.** The shutdown drain runs after the sender is long gone and
-///   sees only which mailbox the envelope sat in and whether it carried a reply
-///   channel, so it can only report [`Operation::Tell`](crate::Operation::Tell) /
+///   exception.** They are made from the queued envelope alone, by the shutdown
+///   drain or by a send that came too late for it. The envelope shows only which
+///   mailbox it sat in and whether it carried a reply channel, so the record can
+///   only name [`Operation::Tell`](crate::Operation::Tell) /
 ///   [`Operation::Ask`](crate::Operation::Ask) for the regular mailbox and
 ///   [`Operation::TellPriority`](crate::Operation::TellPriority) /
 ///   [`Operation::AskPriority`](crate::Operation::AskPriority) for the priority
@@ -293,4 +302,13 @@ pub fn dead_letter_count() -> u64 {
 #[cfg(any(test, feature = "test-utils"))]
 pub fn reset_dead_letter_count() -> u64 {
     DEAD_LETTER_COUNT.swap(0, Ordering::Relaxed)
+}
+
+/// Serializes the unit tests that record dead letters, so that each can check
+/// how far it moved the process-global counter.
+#[cfg(test)]
+pub(crate) fn lock_counter_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

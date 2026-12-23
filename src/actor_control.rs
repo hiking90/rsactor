@@ -74,17 +74,15 @@ pub trait ActorControl: Send + Sync {
     /// Gracefully stops the actor.
     ///
     /// The actor processes the messages queued ahead of the stop signal, then
-    /// stops; messages sent after the signal are discarded and recorded as
-    /// dead letters. Idempotent: a closed mailbox is treated as "stop already in flight".
+    /// stops; regular-mailbox messages sent after the signal are discarded and
+    /// recorded as dead letters. A priority message accepted before the actor
+    /// dequeues the signal is still processed.
+    /// Idempotent: a closed mailbox is treated as "stop already in flight".
     ///
     /// The returned future resolves once the stop signal is **enqueued**, not
     /// when the actor has finished stopping. To observe completion, follow up
-    /// with [`wait_stopped`](Self::wait_stopped). Enqueueing awaits mailbox
-    /// admission, so on a **full** mailbox the future does not resolve until a
-    /// slot frees up — and a self-stop from inside the actor's own handler on
-    /// a full mailbox can never be admitted (the loop that would free a slot
-    /// is parked awaiting that handler). With the `deadlock-detection` feature
-    /// enabled, that self-stop panics instead of hanging; see
+    /// with [`wait_stopped`](Self::wait_stopped). On a full mailbox it waits for
+    /// space; for the self-stop deadlock see
     /// [`ActorRef::stop`](crate::ActorRef::stop).
     fn stop(&self) -> BoxFuture<'_, ()>;
 
@@ -93,7 +91,7 @@ pub trait ActorControl: Send + Sync {
     /// Any messages still queued in the mailbox are discarded without being
     /// processed (the physical drain happens after `on_stop(killed = true)`
     /// returns). **First signal wins**: if a graceful
-    /// stop has already been dequeued, the actor completes that graceful stop
+    /// stop is already in progress, the actor completes that graceful stop
     /// (draining its priority channel and running `on_stop(killed = false)`) and this kill is never observed — and a handler
     /// already executing always runs to completion first; see
     /// [`ActorRef::kill`](crate::ActorRef::kill) for the full semantics.
@@ -108,7 +106,8 @@ pub trait ActorControl: Send + Sync {
     /// [`ActorRef::wait_stopped`](crate::ActorRef::wait_stopped); it signals
     /// completion only and cannot return the actor's
     /// [`ActorResult`](crate::ActorResult). Shutdown dead-letter recording
-    /// may still be in progress when it resolves; see that method.
+    /// may still be in progress when it resolves. Awaited from inside the actor's
+    /// own handler or lifecycle hook it never resolves. See that method for both.
     fn wait_stopped(&self) -> BoxFuture<'_, ()>;
 
     /// Downgrades to a weak control reference.
@@ -153,8 +152,9 @@ pub trait WeakActorControl: Send + Sync {
     fn is_alive(&self) -> bool;
 
     /// Attempts to upgrade to a strong control reference.
-    /// Returns `None` if the actor has been dropped, or if its runtime loop has
-    /// already exited (graceful stop, kill, or lifecycle failure) even while
+    /// Returns `None` once no strong reference is left (`on_stop` may still be
+    /// running), or once the actor's runtime loop has
+    /// exited (graceful stop, kill, or lifecycle failure) even while
     /// strong references still linger elsewhere — see
     /// [`ActorWeak::upgrade`](crate::ActorWeak::upgrade).
     fn upgrade(&self) -> Option<Box<dyn ActorControl>>;

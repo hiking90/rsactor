@@ -25,7 +25,7 @@ alt Successful Initialization
 else Initialization Failure
     OnStart --> Lifecycle: Err(error)
     deactivate OnStart
-    Lifecycle --> JoinHandle: ActorResult::Failed { phase: OnStart, actor: None, error, killed: false }
+    Lifecycle --> JoinHandle: ActorResult::Failed { failure: ActorFailure::OnStart { error }, killed: false }
     deactivate Lifecycle
     note right of JoinHandle: Actor never started - no instance available
 end
@@ -38,15 +38,20 @@ loop Main Actor Loop
         Lifecycle -> Lifecycle: Received ControlSignal::Terminate
         note right of Lifecycle: Kill signal has highest priority
         Lifecycle -> OnStop: Call on_stop(&actor_weak, killed = true)
+    else Termination Channel Closed
+        Lifecycle -> Lifecycle: All ActorRef instances dropped
+        Lifecycle -> OnStop: Call on_stop(&actor_weak, killed = false)
+    else Priority Message Received (opt-in via with_priority())
+        Lifecycle -> Lifecycle: Process priority message
+    else New Idle Subscription (opt-in via with_idle())
+        Lifecycle -> Lifecycle: Install subscribed stream
     else Graceful Stop Message
         Lifecycle -> Lifecycle: Received StopGracefully message
-        Lifecycle -> OnStop: Call on_stop(&actor_weak, killed = false)
-    else Mailbox Closed
-        Lifecycle -> Lifecycle: All ActorRef instances dropped
+        Lifecycle -> Lifecycle: Process remaining priority messages
         Lifecycle -> OnStop: Call on_stop(&actor_weak, killed = false)
     else Message Received
         Lifecycle -> Lifecycle: Process incoming message
-        note right of Lifecycle: Handle message via MessageHandler trait
+        note right of Lifecycle: Handle message via Message<M>::handle
     else on_idle Execution (Idle Handler)
         Lifecycle -> OnIdle: Call actor.on_idle(event, &actor_weak)
         activate OnIdle
@@ -61,9 +66,10 @@ loop Main Actor Loop
             note right of Lifecycle
               Actor terminates due to runtime error.
               on_stop IS called for cleanup.
+              If it fails too: ActorFailure::OnIdleThenOnStop.
             end note
-            Lifecycle -> OnStop: Call on_stop(&actor_weak, killed)
-            Lifecycle --> JoinHandle: ActorResult::Failed { phase: OnIdle, actor: Some(actor), error, killed, .. }
+            Lifecycle -> OnStop: Call on_stop(&actor_weak, killed = false)
+            Lifecycle --> JoinHandle: ActorResult::Failed { failure: ActorFailure::OnIdle { actor, error }, killed: false }
         end
     end
 end
@@ -73,7 +79,7 @@ note over Lifecycle, OnStop
   on_stop is called for:
   - explicit stop/kill requests
   - when all ActorRef instances are dropped
-  - when on_idle returns an error (for cleanup)
+  - when on_idle returns an error (for cleanup; result shown above)
 end note
 
 activate OnStop
@@ -83,9 +89,9 @@ alt on_stop Success
     Lifecycle --> JoinHandle: ActorResult::Completed { actor, killed: false/true }
 
 else on_stop Failure
-    OnStop --> Lifecycle: Err(stop_error)
+    OnStop --> Lifecycle: Err(error)
     deactivate OnStop
-    Lifecycle --> JoinHandle: ActorResult::Failed { phase: OnStop, actor: Some(actor), error: stop_error, killed }
+    Lifecycle --> JoinHandle: ActorResult::Failed { failure: ActorFailure::OnStop { actor, error }, killed: false/true }
 end
 
 deactivate Lifecycle
@@ -103,8 +109,8 @@ alt ActorResult::Completed
 else ActorResult::Failed
     note right of JoinHandle
         Actor failed during lifecycle
-        - phase indicates where failure occurred
-        - error contains failure details
+        - failure.phase() indicates where failure occurred
+        - failure.error() contains failure details
         - actor state may be available for recovery
     end note
 end
@@ -119,7 +125,7 @@ note over OnStart
   ✅ Creates actor instance
   ✅ Can perform async initialization
   ✅ Failure prevents actor creation
-  ✅ Receives ActorRef for self-reference
+  ✅ Receives ActorRef (store only its ActorWeak)
 end note
 
 note over OnIdle
@@ -136,7 +142,7 @@ end note
 note over OnStop
   on_stop():
   ✅ Optional (has default implementation)
-  ✅ Called before actor terminates
+  ✅ Called before actor terminates (not after a panic)
   ✅ killed flag indicates termination type
   ✅ Can perform cleanup operations
   ✅ Failure affects final ActorResult

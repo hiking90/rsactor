@@ -1777,7 +1777,7 @@ mod stop_edge_cases_tests {
 // This replaces the old `on_run` returning `Ok(false)` semantics: in B-1 the
 // stream itself controls how many events are produced, so a single-shot
 // stream produces a single `on_idle` call and then is automatically removed
-// from the runtime's `SelectAll`.
+// from the runtime's set of streams.
 // ============================================================================
 
 mod on_run_disable_tests {
@@ -1828,7 +1828,7 @@ mod on_run_disable_tests {
         let run_count: u32 = actor_ref.ask(GetRunCount).await.unwrap();
         assert_eq!(run_count, 1, "on_idle should have been called exactly once");
 
-        // Wait more and check again - the stream completed, so SelectAll
+        // Wait more and check again - the stream completed, so the runtime
         // removed it; on_idle does not fire again.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let run_count: u32 = actor_ref.ask(GetRunCount).await.unwrap();

@@ -8,7 +8,7 @@
 //! the same message in a unified collection.
 //!
 //! Run with: `cargo run --example handler_demo`
-//! With tracing: `RUST_LOG=debug cargo run --example handler_demo --features tracing`
+//! With tracing: `cargo run --example handler_demo --features tracing`
 
 use anyhow::Result;
 use rsactor::{

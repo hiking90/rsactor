@@ -34,8 +34,9 @@ use std::time::{Duration, SystemTime};
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct MetricsSnapshot {
-    /// Number of **regular-mailbox** messages successfully processed by this
-    /// actor.
+    /// Number of **regular-mailbox** messages whose handler ran to completion,
+    /// including one that returned `Err`; a panicked or cancelled handler is not
+    /// counted.
     ///
     /// Priority messages are deliberately excluded — they are tracked in
     /// [`priority_message_count`](Self::priority_message_count) so callers can
@@ -43,12 +44,16 @@ pub struct MetricsSnapshot {
     /// total.
     pub message_count: u64,
 
-    /// Average time spent processing each message.
+    /// Average time spent processing each **regular-mailbox** message.
+    /// Priority messages are in
+    /// [`avg_priority_processing_time`](Self::avg_priority_processing_time).
     ///
-    /// Returns `Duration::ZERO` if no messages have been processed yet.
+    /// Returns `Duration::ZERO` if no such message has been processed yet.
     pub avg_processing_time: Duration,
 
-    /// Maximum time spent processing any single message.
+    /// Maximum time spent processing any single **regular-mailbox** message.
+    /// Priority messages are in
+    /// [`max_priority_processing_time`](Self::max_priority_processing_time).
     ///
     /// This is useful for identifying slow message handlers or potential bottlenecks.
     pub max_processing_time: Duration,
@@ -75,10 +80,12 @@ pub struct MetricsSnapshot {
     /// [`ActorRef::subscribe_idle`](crate::ActorRef::subscribe_idle).
     pub idle_event_count: u64,
 
-    /// Average time spent in `on_idle` per dispatched event.
+    /// Average time spent in `on_idle` per dispatched event (successful returns
+    /// only).
     pub avg_idle_processing_time: Duration,
 
-    /// Maximum time spent in any single `on_idle` dispatch.
+    /// Maximum time spent in any single `on_idle` dispatch (successful returns
+    /// only).
     pub max_idle_processing_time: Duration,
 
     /// Time elapsed since the actor was started.
@@ -92,15 +99,17 @@ pub struct MetricsSnapshot {
     /// retained `ActorRef`, or through an `ActorWeak` via
     /// [`ActorWeak::metrics`](crate::ActorWeak::metrics) (which works even
     /// after the actor stopped and `upgrade()` fails), for post-mortem
-    /// analysis. `uptime` is wall-clock based — it keeps growing after the
-    /// actor has stopped.
+    /// analysis. `uptime` is measured with a monotonic clock
+    /// ([`Instant`](std::time::Instant)) and keeps growing after the actor has
+    /// stopped.
     /// Combine with `last_activity` or
     /// [`ActorRef::is_alive`](crate::ActorRef::is_alive) when deciding whether
     /// the actor is still running.
     pub uptime: Duration,
 
     /// Timestamp of the last completed unit of work — a message (regular or
-    /// priority) or an idle event.
+    /// priority) or an idle event. Truncated to whole milliseconds, so it can be
+    /// up to 1 ms earlier than the completion.
     ///
     /// Returns `None` if no work has completed yet.
     pub last_activity: Option<SystemTime>,

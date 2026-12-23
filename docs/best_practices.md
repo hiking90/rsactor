@@ -187,25 +187,21 @@ match join_handle.await? {
         println!("Actor completed successfully");
         // Access final actor state if needed
     }
-    ActorResult::Failed { error, phase, actor, killed, .. } => {
-        match phase {
-            FailurePhase::OnStart => {
-                eprintln!("Actor failed to start: {}", error);
-                // No actor state available
-            }
-            FailurePhase::OnIdle => {
-                eprintln!("Actor failed during runtime: {}", error);
-                // Actor state available for inspection/recovery
-                if let Some(actor_state) = actor {
-                    // Inspect or recover state
-                }
-            }
-            FailurePhase::OnStop => {
-                eprintln!("Actor failed during cleanup: {}", error);
-                // Actor state available
-            }
+    ActorResult::Failed { failure, killed } => match failure {
+        ActorFailure::OnStart { error } => {
+            eprintln!("Actor failed to start: {}", error);
+            // No actor state available
         }
-    }
+        ActorFailure::OnIdle { actor, error } => {
+            eprintln!("Actor failed during runtime: {}", error);
+            // Actor state available for inspection/recovery
+        }
+        ActorFailure::OnStop { actor, error } => {
+            eprintln!("Actor failed during cleanup: {}", error);
+            // Actor state available
+        }
+        other => eprintln!("Actor failed in {}: {}", other.phase(), other.error()),
+    },
 }
 ```
 
@@ -440,7 +436,7 @@ actor_ref.stop().await;
 let result = join_handle.await?;
 match result {
     ActorResult::Completed { .. } => println!("Actor completed successfully"),
-    ActorResult::Failed { error, .. } => eprintln!("Actor failed: {}", error),
+    ActorResult::Failed { failure, .. } => eprintln!("Actor failed: {}", failure.error()),
 }
 ```
 

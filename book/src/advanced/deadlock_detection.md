@@ -184,8 +184,9 @@ let response = rx.await?;
 
 ## Limitations
 
-- **`blocking_ask`**: Not tracked, as it's designed for non-actor contexts that can't form cycles.
-- **Concurrent asks**: Using `tokio::join!` to send multiple `ask` calls from one handler may miss some cycles, since the graph stores one edge per caller.
+- **`blocking_ask`**: Tracked only when called directly in a handler or lifecycle hook. A call from a `spawn_blocking` closure or another thread is not; if the handler waits for that thread, a cycle through it hangs silently.
+- **`ask` raced in `select!` or an outer `timeout`**: The detector cannot see that the handler may stop waiting, so an `ask` in a cycle panics even if another branch would have ended the wait.
+- **`ask_priority` to an actor that is stopping**: A graceful stop closes the priority channel before `on_stop` runs, so a waiting `ask_priority` fails. If `on_stop`, or the handler of a priority message still processed after the close, asks the caller before the caller has noticed, one of the two asks panics although no deadlock exists. Use `tell` there towards such an actor.
 - **`tokio::spawn` in handlers**: Spawned tasks don't inherit the actor identity, so their `ask` calls aren't tracked.
 
 ## Performance

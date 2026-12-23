@@ -6,11 +6,11 @@ use std::time::Duration;
 
 /// Identifies the operation family that produced an [`Error::Timeout`].
 ///
-/// Each async and blocking send/ask method reports its own name here, so a
-/// caller inspecting a timeout can tell which API it invoked regardless of
-/// which internal execution path served it. Marked `#[non_exhaustive]` so new
-/// operations can be added without breaking exhaustive matches — include a `_`
-/// arm when matching.
+/// Each async and blocking send/ask method reports its own name here, except
+/// that `tell_with_timeout` reports `Tell` and `ask_with_timeout` reports `Ask`.
+/// The name does not depend on which internal execution path served the call.
+/// Marked `#[non_exhaustive]` so new operations can be added without breaking
+/// exhaustive matches — include a `_` arm when matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Operation {
@@ -99,14 +99,16 @@ impl std::fmt::Display for Channel {
 ///
 /// These errors may be encountered during various actor operations, such as sending messages
 /// with [`tell`](crate::actor_ref::ActorRef::tell) or [`ask`](crate::actor_ref::ActorRef::ask),
-/// or during actor lifecycle operations like [`spawn`](crate::spawn).
+/// registering a stream with [`subscribe_idle`](crate::actor_ref::ActorRef::subscribe_idle), or
+/// calling [`set_default_mailbox_capacity`](crate::set_default_mailbox_capacity).
 ///
 /// This enum is marked `#[non_exhaustive]` so new variants can be added in future versions
 /// without breaking existing exhaustive matches — callers should include a `_` arm when
 /// matching on `Error`.
 pub enum Error {
-    /// Error when sending a message to an actor's channel that has been closed
-    /// (the actor is no longer alive).
+    /// Error when sending to an actor's channel that has been closed: the actor
+    /// has stopped, or has begun to stop. The idle-subscribe channel, and on a
+    /// graceful stop the priority channel, close before `on_stop` runs.
     ///
     /// For "channel full" failures see [`Error::ChannelFull`].
     #[non_exhaustive]
@@ -121,7 +123,7 @@ pub enum Error {
     },
     /// Error when a bounded channel is currently at capacity.
     ///
-    /// Unlike [`Error::Send`] (which means the actor is dead), this is a *transient*
+    /// Unlike [`Error::Send`] (which means the channel is closed for good), this is a *transient*
     /// failure — the actor is alive and the channel will drain as the runtime makes
     /// progress. [`Error::is_retryable`] returns `true` for this variant.
     ///
@@ -188,12 +190,12 @@ pub enum Error {
     },
     /// Error from a runtime-level operation.
     ///
-    /// Emitted when a `blocking_*` call has to run on a dedicated thread with a
-    /// temporary Tokio runtime (because the caller is not already inside a
-    /// multi-thread runtime) and that runtime fails to build, or its worker
-    /// thread panics. When the thread cannot be spawned or the runtime cannot
-    /// be built, the message never reached the mailbox and is also recorded as
-    /// a [`RuntimeUnavailable`](crate::dead_letter::DeadLetterReason::RuntimeUnavailable)
+    /// Emitted when a `blocking_*` call with a timeout, made outside a
+    /// multi-thread runtime, cannot spawn its dedicated thread or build the
+    /// temporary Tokio runtime there, or when that thread panics. When the
+    /// thread cannot be spawned or the runtime cannot be built, the message
+    /// never reached the mailbox and is also recorded as a
+    /// [`RuntimeUnavailable`](crate::dead_letter::DeadLetterReason::RuntimeUnavailable)
     /// dead letter; a worker-thread panic is not recorded, since the message
     /// may already have been admitted. Actor *lifecycle* failures (`on_start` / `on_idle` /
     /// `on_stop`) are **not** reported here — they surface through
@@ -201,7 +203,7 @@ pub enum Error {
     /// error type.
     #[non_exhaustive]
     Runtime {
-        /// ID of the actor where the runtime error occurred
+        /// ID of the actor the `blocking_*` call was addressed to
         identity: Identity,
         /// Additional context about the error
         details: String,
@@ -300,7 +302,7 @@ impl std::fmt::Display for Error {
             Error::Runtime {
                 identity, details, ..
             } => {
-                write!(f, "Runtime error in actor {identity}: {details}")
+                write!(f, "Blocking call to actor {identity} failed: {details}")
             }
             Error::MailboxCapacity { message } => {
                 write!(f, "Mailbox capacity error: {message}")
@@ -379,7 +381,7 @@ impl Error {
     /// |------------|-----------|--------|
     /// | `Timeout` | ✓ Yes | Transient; may succeed with longer timeout. For ask variants the original message may still be processed — retry only idempotent messages |
     /// | `ChannelFull` | ✓ Yes | Transient; bounded buffer drains as actor makes progress |
-    /// | `Send` | ✗ No | Actor stopped; channel permanently closed |
+    /// | `Send` | ✗ No | Actor stopped or stopping; channel permanently closed |
     /// | `Receive` | ✗ No | Reply channel dropped; cannot recover |
     /// | `Downcast` | ✗ No | Type mismatch; programming error |
     /// | `Runtime` | ✗ No | Failed to spawn/build the temporary blocking runtime |
@@ -448,8 +450,9 @@ impl Error {
     pub fn debugging_tips(&self) -> &'static [&'static str] {
         match self {
             Error::Send { .. } => &[
-                "Verify the actor is still running with `actor_ref.is_alive()`",
-                "The actor's mailbox is closed - the actor has terminated",
+                "The target channel is closed - the actor has stopped or has begun to stop",
+                "To confirm that the actor has stopped, await `wait_stopped()` or its `JoinHandle`; \
+                 `is_alive()` can still return true while `on_stop` runs",
                 "Consider using `ActorWeak` for long-lived references",
             ],
             Error::ChannelFull { .. } => &[
@@ -464,8 +467,8 @@ impl Error {
             ],
             Error::Receive { .. } => &[
                 "The actor dropped the reply channel before responding",
-                "Check if the message handler panicked or returned early",
-                "Verify the handler correctly awaits async operations",
+                "Check if the message handler panicked",
+                "The actor was stopped or killed before it processed the message",
             ],
             Error::Timeout {
                 operation:
@@ -487,9 +490,8 @@ impl Error {
                 "Use `tell` instead if you don't need a response",
             ],
             Error::Downcast { .. } => &[
-                "The handler returned a different type than expected",
-                "Verify the Message trait impl returns correct Reply type",
-                "This usually indicates a bug in handler implementation",
+                "The compiler guarantees the reply type, so this is a bug in rsactor, not in the \
+                 message handler - please report it",
             ],
             Error::Runtime { .. } => &[
                 "Emitted when a blocking_* call fails to build or run its dedicated temporary runtime",
@@ -504,11 +506,10 @@ impl Error {
                 "To give one actor type its own capacity, set Actor::MAILBOX_CAPACITY instead - it takes precedence over this process-wide default",
             ],
             Error::Join { .. } => &[
-                "The spawned task panicked or was cancelled by the runtime",
+                "The spawned task panicked, or was cancelled by abort() or by the shutdown of its runtime",
                 "Run with RUST_BACKTRACE=1 or RUST_BACKTRACE=full for panic details",
                 "Match on `Error::Join { source, .. }` and use `source.is_panic()` / `source.is_cancelled()` to distinguish the cause",
                 "Check for unwrap(), expect(), or panic!() calls in actor code",
-                "Verify tokio runtime wasn't shut down while actor was running",
             ],
             Error::PriorityChannelNotEnabled { .. } => &[
                 "Spawn the actor with SpawnOptions::new().with_priority() via spawn_with_options()",
@@ -527,7 +528,7 @@ impl Error {
 /// A Result type specialized for rsactor operations.
 ///
 /// This type is returned by most actor operations like [`tell`](crate::actor_ref::ActorRef::tell),
-/// [`ask`](crate::actor_ref::ActorRef::ask), [`stop`](crate::actor_ref::ActorRef::stop), etc.
+/// [`ask`](crate::actor_ref::ActorRef::ask), [`ask_join`](crate::actor_ref::ActorRef::ask_join), etc.
 ///
 /// # Examples
 ///
@@ -789,7 +790,7 @@ mod tests {
                     details: "panic in handler".into(),
                     source: None,
                 },
-                &["Runtime error in actor", "panic in handler"],
+                &["Blocking call to actor", "failed: panic in handler"],
             ),
             (
                 Error::MailboxCapacity {
@@ -852,8 +853,8 @@ mod tests {
 
         let display_str = format!("{error}");
         assert!(
-            display_str.contains("Runtime error in actor"),
-            "Display should mention runtime error"
+            display_str.contains("Blocking call to actor"),
+            "Display should mention the blocking call"
         );
         assert!(
             display_str.contains("TestActor"),

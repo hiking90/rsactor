@@ -73,27 +73,23 @@ use std::time::Duration;
 /// ```
 pub trait TellHandler<M: Send + 'static>: Send + Sync {
     /// Sends a message without waiting for a reply.
+    ///
+    /// Same semantics, deadlock hazard and panics as
+    /// [`ActorRef::tell`](crate::ActorRef::tell).
     fn tell(&self, msg: M) -> BoxFuture<'_, Result<()>>;
 
     /// Sends a message with timeout.
+    ///
+    /// Same semantics and panics as
+    /// [`ActorRef::tell_with_timeout`](crate::ActorRef::tell_with_timeout).
     fn tell_with_timeout(&self, msg: M, timeout: Duration) -> BoxFuture<'_, Result<()>>;
 
     /// Blocking version of tell.
     ///
     /// `timeout: None` blocks indefinitely until the message is admitted;
-    /// `timeout: Some(duration)` guarantees bounded waiting. The execution
-    /// mechanism (and its overhead) depends on the calling context — see
-    /// [`ActorRef::blocking_tell`](crate::ActorRef::blocking_tell) for the
-    /// authoritative "Execution paths" breakdown.
-    ///
-    /// # Panics
-    ///
-    /// Panics only when the mailbox is full — the `try_send` hot path never
-    /// blocks. See
-    /// [`ActorRef::blocking_tell`](crate::ActorRef::blocking_tell) for the
-    /// execution paths these conditions map onto.
-    ///
-    #[doc = include_str!("doc/blocking_panics.md")]
+    /// `timeout: Some(duration)` guarantees bounded waiting. Same execution
+    /// paths, deadlock hazard and panics as
+    /// [`ActorRef::blocking_tell`](crate::ActorRef::blocking_tell).
     fn blocking_tell(&self, msg: M, timeout: Option<Duration>) -> Result<()>;
 
     /// Clone this handler into a new boxed instance.
@@ -132,27 +128,23 @@ pub trait TellHandler<M: Send + 'static>: Send + Sync {
 /// ```
 pub trait AskHandler<M: Send + 'static, R: Send + 'static>: Send + Sync {
     /// Sends a message and awaits a reply.
+    ///
+    /// Same semantics, deadlock hazard and panics as
+    /// [`ActorRef::ask`](crate::ActorRef::ask).
     fn ask(&self, msg: M) -> BoxFuture<'_, Result<R>>;
 
     /// Sends a message and awaits a reply with timeout.
+    ///
+    /// Same semantics, self-ask stall and panics as
+    /// [`ActorRef::ask_with_timeout`](crate::ActorRef::ask_with_timeout).
     fn ask_with_timeout(&self, msg: M, timeout: Duration) -> BoxFuture<'_, Result<R>>;
 
     /// Blocking version of ask.
     ///
     /// `timeout: None` blocks indefinitely until the reply arrives;
-    /// `timeout: Some(duration)` guarantees bounded waiting. The execution
-    /// mechanism (and its overhead) depends on the calling context — see
-    /// [`ActorRef::blocking_ask`](crate::ActorRef::blocking_ask) for the
-    /// authoritative "Execution paths" breakdown.
-    ///
-    /// # Panics
-    ///
-    /// These apply even when the mailbox has room — unlike `blocking_tell`
-    /// there is no non-blocking fast path, because the reply must always be
-    /// awaited. See [`ActorRef::blocking_ask`](crate::ActorRef::blocking_ask)
-    /// for the execution paths these conditions map onto.
-    ///
-    #[doc = include_str!("doc/blocking_panics.md")]
+    /// `timeout: Some(duration)` guarantees bounded waiting. Same execution
+    /// paths, deadlock hazard and panics as
+    /// [`ActorRef::blocking_ask`](crate::ActorRef::blocking_ask).
     fn blocking_ask(&self, msg: M, timeout: Option<Duration>) -> Result<R>;
 
     /// Clone this handler into a new boxed instance.
@@ -195,8 +187,9 @@ pub trait AskHandler<M: Send + 'static, R: Send + 'static>: Send + Sync {
 /// ```
 pub trait WeakTellHandler<M: Send + 'static>: Send + Sync {
     /// Attempts to upgrade to a strong handler.
-    /// Returns `None` if the actor has been dropped, or if its runtime loop has
-    /// already exited (graceful stop, kill, or lifecycle failure) even while
+    /// Returns `None` once no strong reference is left (`on_stop` may still be
+    /// running), or once the actor's runtime loop has
+    /// exited (graceful stop, kill, or lifecycle failure) even while
     /// strong references still linger elsewhere — see
     /// [`ActorWeak::upgrade`](crate::ActorWeak::upgrade).
     fn upgrade(&self) -> Option<Box<dyn TellHandler<M>>>;
@@ -235,8 +228,9 @@ pub trait WeakTellHandler<M: Send + 'static>: Send + Sync {
 /// ```
 pub trait WeakAskHandler<M: Send + 'static, R: Send + 'static>: Send + Sync {
     /// Attempts to upgrade to a strong handler.
-    /// Returns `None` if the actor has been dropped, or if its runtime loop has
-    /// already exited (graceful stop, kill, or lifecycle failure) even while
+    /// Returns `None` once no strong reference is left (`on_stop` may still be
+    /// running), or once the actor's runtime loop has
+    /// exited (graceful stop, kill, or lifecycle failure) even while
     /// strong references still linger elsewhere — see
     /// [`ActorWeak::upgrade`](crate::ActorWeak::upgrade).
     fn upgrade(&self) -> Option<Box<dyn AskHandler<M, R>>>;

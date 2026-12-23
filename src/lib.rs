@@ -36,7 +36,8 @@
 //! - **Typed Messages**: Messages are strongly typed, and replies are also typed.
 //! - **Macro for Message Handling**:
 //!   - [`message_handlers`] attribute macro with `#[handler]` method attributes for automatic message handling (recommended)
-//! - **Type Safety Features**: [`ActorRef<T>`] provides compile-time type safety with zero runtime overhead
+//! - **Type Safety Features**: [`ActorRef<T>`] rejects a message without a handler at compile time; at run time
+//!   each message and reply is boxed, and the handler is called through dynamic dispatch
 //! - **Built-in Observability**: logging through the [`tracing`](https://crates.io/crates/tracing)
 //!   crate is always compiled in — lifecycle errors, dead letters and handler
 //!   errors are emitted whether or not any cargo feature is enabled:
@@ -45,11 +46,16 @@
 //!   - The `log` feature enables tracing's own `log` bridge, which forwards
 //!     tracing's records to the [`log`](https://crates.io/crates/log) crate
 //!     until a `tracing` dispatcher is first set in the process
-//!   - Structured, non-redundant logs for easier debugging and monitoring
+//!   - Structured logs for easier debugging and monitoring. One failed send can emit several
+//!     `warn!` events; count failures by the target `rsactor::dead_letter` (an `ask` that timed out
+//!     can be recorded a second time, see [`DeadLetterReason::DiscardedAtShutdown`])
 //! - **Dead Letter Tracking**: Automatic logging of undelivered messages via [`DeadLetterReason`]:
 //!   - All failed message deliveries are logged with actor and message type information
+//!     (a send to a priority channel that was not enabled is a configuration error, not a dead letter;
+//!     a send whose future is dropped before admission, e.g. by an outer `timeout` or `select!`,
+//!     leaves no record)
 //!   - Helps identify stopped actors, timeouts, and dropped replies
-//!   - Zero overhead on successful message delivery (hot path optimization)
+//!   - A successful delivery runs no recording code; each send only checks once whether the queue is closed
 //! - **Enhanced Error Debugging**: Rich error information via [`Error::debugging_tips()`](Error::debugging_tips) and [`Error::is_retryable()`](Error::is_retryable):
 //!   - Actionable debugging tips for each error type
 //!   - Retry classification for timeout errors
@@ -72,7 +78,7 @@
 //!
 //! - **Selective Processing**: Only methods marked with `#[handler]` are treated as message handlers.
 //! - **Clean Separation**: Regular methods can coexist with message handlers within the same `impl` block.
-//! - **Automatic Generation**: The macro automatically generates the necessary `Message` trait implementations and handler registrations.
+//! - **Automatic Generation**: The macro automatically generates the necessary `Message` trait implementations.
 //! - **Type Safety**: Message handler signatures are verified at compile time.
 //! - **Reduced Boilerplate**: Eliminates the need to manually implement `Message` traits.
 //!
@@ -232,10 +238,12 @@
 //! diagnostics — no cargo feature gates them:
 //!
 //! - `on_start` / `on_idle` / `on_stop` failures (`error!`)
-//! - Dead letters, i.e. messages that were never delivered or never processed
-//!   (`warn!`, see [`DeadLetterReason`])
-//! - Handler errors surfaced through the default
-//!   [`Message::on_tell_result`] (`error!`)
+//! - Dead letters, i.e. messages that were not delivered or not processed, and
+//!   `ask`s whose reply was not observed: after a timeout the handler may still
+//!   have run (`warn!`, see [`DeadLetterReason`])
+//! - Errors a handler returns for a `tell` (`error!`), through the
+//!   [`Message::on_tell_result`] override that `#[handler]` generates; the
+//!   default method logs nothing
 //!
 //! What differs between applications is who consumes those events.
 //!
@@ -256,7 +264,7 @@
 //! ```
 //!
 //! ```bash
-//! RUST_LOG=debug cargo run --example basic
+//! cargo run --example basic
 //! ```
 //!
 //! ### With a `log` logger (the `log` feature)
@@ -281,7 +289,9 @@
 //!
 //! ```rust,ignore
 //! fn main() {
-//!     env_logger::init();
+//!     // Without `RUST_LOG`, env_logger shows only errors unless told otherwise.
+//!     let env = env_logger::Env::default().default_filter_or("warn");
+//!     env_logger::Builder::from_env(env).init();
 //!     // rsactor's warn!/error! events now arrive as log records.
 //! }
 //! ```
@@ -295,8 +305,8 @@
 //!
 //! The `tracing` **feature** is narrower than the crate of the same name. It
 //! only adds [`#[tracing::instrument]`](macro@tracing::instrument) spans around the
-//! lifecycle and message-dispatch paths, plus the per-message timing those
-//! spans report. Logging works without it.
+//! lifecycle and message-dispatch paths, plus one DEBUG event per handled
+//! message with its processing time. Logging works without it.
 //!
 //! ```toml
 //! [dependencies]
@@ -306,7 +316,7 @@
 //! ```
 //!
 //! ```bash
-//! RUST_LOG=debug cargo run --example basic --features tracing
+//! cargo run --example basic --features tracing
 //! ```
 //!
 //! This crate-level documentation provides an overview of [`rsActor`](crate).
@@ -336,6 +346,8 @@ pub use actor_result::{ActorFailure, ActorResult, FailurePhase};
 
 mod actor;
 pub use actor::{Actor, Message};
+
+mod mailbox;
 
 mod handler;
 pub use handler::{AskHandler, TellHandler, WeakAskHandler, WeakTellHandler};
@@ -391,6 +403,9 @@ pub fn __log_handler_error(
     );
 }
 
+use actor_ref::ActorRefInner;
+use std::marker::PhantomData;
+use std::sync::Arc;
 use std::{future::Future, sync::atomic::AtomicU64, sync::OnceLock};
 
 use tokio::sync::{mpsc, oneshot};
@@ -442,20 +457,33 @@ impl std::fmt::Display for Identity {
 /// This trait allows different message types to be handled uniformly within the actor system,
 /// enabling storage of various message types in the same mailbox while preserving type safety
 /// through the `Message` trait implementation.
-trait PayloadHandler<A>: Send
-where
-    A: Actor,
-{
+///
+/// The trait has no type parameter for the actor, and neither does
+/// [`MailboxMessage`]. The mailbox channel is therefore one type,
+/// `mpsc::Sender<MailboxMessage>`, for every actor, and the channel code, the
+/// envelope's drop code and the shutdown drain are not compiled again for each
+/// actor type. The actor type is recorded in the implementor
+/// ([`Payload`]) and recovered by a downcast in `handle_message`.
+pub(crate) trait PayloadHandler: Send {
     /// Handles the message by calling the appropriate handler and optionally sending a reply.
     ///
     /// # Parameters
-    /// - `actor`: Mutable reference to the actor instance
-    /// - `actor_ref`: Reference to the actor for potential self-messaging
+    /// - `actor`: The actor instance, as `dyn Any`. Its concrete type must be
+    ///   the actor type this payload was boxed for.
+    /// - `actor_ref`: The sender set of that same actor, for potential self-messaging
     /// - `reply_channel`: Optional channel to send the result back for `ask` operations
+    ///
+    /// # Panics
+    ///
+    /// Panics if `actor` is not of the actor type the payload was boxed for.
+    /// A payload is boxed by [`erase_payload`] inside an `ActorRef<A>` send
+    /// method and written to that reference's own channel, whose only
+    /// receiver is the runtime loop of an actor of type `A`, so the types
+    /// match for every envelope the loop receives.
     fn handle_message(
         self: Box<Self>,
-        actor: &mut A,
-        actor_ref: ActorRef<A>,
+        actor: &mut (dyn std::any::Any + Send),
+        actor_ref: Arc<ActorRefInner>,
         reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
     ) -> BoxFuture<'_, ()>;
 
@@ -480,37 +508,93 @@ where
 /// idle-stream types as well.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-impl<A, T> PayloadHandler<A> for T
+/// An idle-event stream on its way through the idle-subscribe channel.
+///
+/// The stream's item type is the actor's `IdleEvent`, so the typed
+/// [`IdleEventStream<T>`](crate::actor::IdleEventStream) would make the
+/// channel type differ per actor. [`ActorRef::subscribe_idle`] boxes the
+/// stream once more as `dyn Any` and the runtime loop of the same actor
+/// downcasts it back, which costs one allocation per subscription.
+pub(crate) type ErasedIdleStream = Box<dyn std::any::Any + Send>;
+
+/// A message of type `T` addressed to an actor of type `A`.
+///
+/// `A` appears only in the type: it selects which `Message<T>` impl
+/// `handle_message` calls. A wrapper is needed because a blanket
+/// `impl<A, T> PayloadHandler for T` leaves `A` unconstrained, and one
+/// message type can be handled by several actor types. The marker is
+/// zero-sized, so boxing a `Payload<A, T>` allocates the same as boxing `T`.
+struct Payload<A, T> {
+    msg: T,
+    _actor: PhantomData<fn(&mut A)>,
+}
+
+/// Boxes `msg` as a payload that calls actor `A`'s handler for `T`.
+pub(crate) fn erase_payload<A, T>(msg: T) -> Box<dyn PayloadHandler>
+where
+    A: Actor + Message<T>,
+    T: Send + 'static,
+{
+    Box::new(Payload::<A, T> {
+        msg,
+        _actor: PhantomData,
+    })
+}
+
+/// Panics for an item from an actor's queue that was boxed for an actor of
+/// another type. See `PayloadHandler::handle_message` and
+/// [`unerase_idle_stream`](crate::actor::unerase_idle_stream).
+///
+/// Out of line and non-generic, like [`reply_not_delivered`], so the code is
+/// not repeated in every instantiation of the caller.
+#[cold]
+#[inline(never)]
+pub(crate) fn actor_type_mismatch(item: &'static str) -> ! {
+    panic!("rsactor internal error: {item} was delivered to an actor of a type other than the one it was sent to");
+}
+
+/// Logs a reply whose caller stopped waiting before the handler finished
+/// (`ask_with_timeout` elapsed, the caller's future was cancelled, a hedged
+/// request lost the race, ...). That is a normal, caller-driven outcome — not an
+/// actor fault. So this logs at `debug`, never `error`, to keep routine
+/// timeouts/cancellations out of error-level monitoring. Only the timeout case
+/// has a caller-side dead letter; a cancelled `ask` leaves just this record.
+#[cold]
+#[inline(never)]
+fn reply_not_delivered(actor: Identity, message_type: &'static str) {
+    tracing::debug!(
+        actor = %actor,
+        message_type = %message_type,
+        "Reply not delivered - receiver no longer waiting"
+    );
+}
+
+impl<A, T> PayloadHandler for Payload<A, T>
 where
     A: Actor + Message<T>,
     T: Send + 'static,
 {
     fn handle_message(
         self: Box<Self>,
-        actor: &mut A,
-        actor_ref: ActorRef<A>,
+        actor: &mut (dyn std::any::Any + Send),
+        actor_ref: Arc<ActorRefInner>,
         reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
     ) -> BoxFuture<'_, ()> {
+        let Some(actor) = actor.downcast_mut::<A>() else {
+            actor_type_mismatch(std::any::type_name::<T>())
+        };
+        // `actor_ref` came out of an envelope delivered to an actor of type
+        // `A` (checked just above), so it is that actor's sender set.
+        let actor_ref = ActorRef::<A>::from_inner(actor_ref);
         async move {
-            let result = Message::handle(actor, *self, &actor_ref).await;
+            let result = Message::handle(actor, self.msg, &actor_ref).await;
             if let Some(channel) = reply_channel {
                 // `oneshot::Sender::send` fails only when the receiver has been
-                // dropped, i.e. the caller stopped waiting for the reply before
-                // the handler finished (`ask_with_timeout` elapsed, the caller's
-                // future was cancelled, a hedged request lost the race, ...). That
-                // is a normal, caller-driven outcome — not an actor fault — and the
-                // caller side already records a dead letter. So this logs at
-                // `debug`, never `error`, to keep routine timeouts/cancellations
-                // out of error-level monitoring. The success arm is deliberately
-                // silent: every delivered reply paying a tracing event would
-                // contradict the hot-path zero-overhead goal and carries no
-                // diagnostic value.
+                // dropped. The success arm is deliberately silent: an event for
+                // every delivered reply would add work to every `ask` and
+                // carries no diagnostic value.
                 if channel.send(Box::new(result)).is_err() {
-                    tracing::debug!(
-                        actor = %actor_ref.identity(),
-                        message_type = %std::any::type_name::<T>(),
-                        "Reply not delivered - receiver no longer waiting"
-                    );
+                    reply_not_delivered(actor_ref.identity(), std::any::type_name::<T>());
                 }
             } else {
                 <A as Message<T>>::on_tell_result(&result, &actor_ref);
@@ -529,28 +613,34 @@ where
 /// This enum includes both user-defined messages (wrapped in `Envelope`)
 /// and control messages like `StopGracefully`. The `Terminate` control signal
 /// is handled through a separate dedicated channel.
-pub(crate) enum MailboxMessage<T>
-where
-    T: Actor,
-{
+///
+/// Not generic over the actor type; see [`PayloadHandler`] for why.
+pub(crate) enum MailboxMessage {
     /// A user-defined message to be processed by the actor.
     Envelope {
-        /// The message payload containing the actual message data.
-        payload: Box<dyn PayloadHandler<T>>,
-        /// Optional channel to send the reply back to the caller (used for `ask` operations).
-        reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
-        /// The actor reference for potential self-messaging or context.
-        actor_ref: ActorRef<T>,
         /// Deadlock-detection slot: the callee-side edge-removal token for an
         /// `ask`, dropped by the runtime right after the reply is sent. Empty
         /// for `tell` envelopes; a plain `()` when the feature is off.
+        ///
+        /// Must stay the first field: fields drop in this order, and the `Drop` of
+        /// the message can take long. An actor that asks the caller back meanwhile
+        /// would panic on a cycle that no longer exists if the edge were still there.
         ask_edge: AskEdgeSlot,
+        /// The message payload containing the actual message data.
+        payload: Box<dyn PayloadHandler>,
+        /// Optional channel to send the reply back to the caller (used for `ask` operations).
+        reply_channel: Option<oneshot::Sender<Box<dyn std::any::Any + Send>>>,
+        /// The receiving actor's sender set, from which the handler's
+        /// `&ActorRef<T>` argument is built. Holding it keeps the actor from
+        /// terminating by ref-drop while the envelope is queued.
+        actor_ref: Arc<ActorRefInner>,
     },
     /// A signal for the actor to stop gracefully after processing existing messages in its mailbox.
     ///
-    /// The contained `ActorRef<T>` prevents the actor from being dropped until this message is processed.
+    /// The contained sender set (the one behind the `ActorRef<T>` that called `stop()`) prevents
+    /// the actor from being dropped until this message is processed.
     #[allow(dead_code)]
-    StopGracefully(ActorRef<T>),
+    StopGracefully(Arc<ActorRefInner>),
 }
 
 /// Control signals sent through a dedicated high-priority channel.
@@ -562,11 +652,6 @@ pub(crate) enum ControlSignal {
     /// A signal for the actor to terminate immediately without processing remaining mailbox messages.
     Terminate,
 }
-
-/// Type alias for the sender side of an actor's mailbox channel.
-///
-/// This is used by `ActorRef` to send messages to the actor's mailbox.
-pub(crate) type MailboxSender<T> = mpsc::Sender<MailboxMessage<T>>;
 
 /// Global configuration for the default mailbox capacity.
 ///
@@ -704,9 +789,9 @@ pub struct SpawnOptions {
     /// [`IdleSubscribeError`](crate::IdleSubscribeError) carrying
     /// [`Error::IdleChannelNotEnabled`]. Toggled via [`SpawnOptions::with_idle`].
     ///
-    /// Disabling it by default removes one always-active branch from the actor's runtime
-    /// `select!` loop, which the majority of actors (those that never use `on_idle`) would
-    /// otherwise pay on every message.
+    /// Disabling it by default spares the majority of actors (those that never use
+    /// `on_idle`) a channel that the runtime's `select!` loop would otherwise poll on
+    /// every message.
     pub(crate) idle_enabled: bool,
     /// Capacity of the idle-subscribe channel when it is enabled. Defaults to
     /// [`IDLE_SUBSCRIBE_CHANNEL_CAPACITY`]. Set via
@@ -782,9 +867,9 @@ impl SpawnOptions {
     /// is created: `subscribe_idle` fails with an [`IdleSubscribeError`] carrying
     /// [`Error::IdleChannelNotEnabled`] and `on_idle` is never called.
     ///
-    /// Idle support is off by default because it costs an always-active branch in the
-    /// runtime's `select!` loop — a per-message overhead that only actors using `on_idle`
-    /// should pay. Enable it when (and only when) the actor subscribes idle streams.
+    /// Idle support is off by default because it costs a channel that the runtime's
+    /// `select!` loop polls on every message — an overhead that only actors using
+    /// `on_idle` should pay. Enable it when (and only when) the actor subscribes idle streams.
     pub fn with_idle(mut self) -> Self {
         self.idle_enabled = true;
         self
@@ -910,32 +995,20 @@ pub fn spawn_with_options<T: Actor>(
         std::any::type_name::<T>(),
     );
 
-    let (mailbox_tx, mailbox_rx) = mpsc::channel(mailbox_capacity);
+    let (mailbox, receivers) = mailbox::channels(
+        mailbox_capacity,
+        opts.priority_enabled.then_some(PRIORITY_CHANNEL_CAPACITY),
+        opts.idle_enabled.then_some(opts.idle_capacity),
+    );
     let (terminate_tx, terminate_rx) = mpsc::channel::<ControlSignal>(1);
-
-    let (priority_tx, priority_rx) = if opts.priority_enabled {
-        let (tx, rx) = mpsc::channel(PRIORITY_CHANNEL_CAPACITY);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-
-    let (idle_subscribe_tx, idle_subscribe_rx) = if opts.idle_enabled {
-        let (tx, rx) = mpsc::channel(opts.idle_capacity);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
 
     #[cfg(feature = "metrics")]
     let metrics = std::sync::Arc::new(metrics::MetricsCollector::new());
 
     let actor_ref = ActorRef::new(
         actor_id,
-        mailbox_tx,
-        priority_tx,
+        mailbox,
         terminate_tx,
-        idle_subscribe_tx,
         #[cfg(feature = "metrics")]
         metrics,
     );
@@ -951,10 +1024,9 @@ pub fn spawn_with_options<T: Actor>(
     // this captured argument.
     let chans = crate::actor::LifecycleChannels::new(
         actor_id,
-        mailbox_rx,
-        priority_rx,
+        receivers,
         terminate_rx,
-        idle_subscribe_rx,
+        Arc::downgrade(&actor_ref.inner),
     );
     let join_handle = tokio::spawn(crate::actor::run_actor_lifecycle(
         args,
@@ -1058,3 +1130,38 @@ pub fn spawn_with_options<T: Actor>(
 /// anything here.
 #[cfg(doctest)]
 struct HandlerReceiverDoctests;
+
+/// Compile-time checks that `#[message_handlers]` rejects a second `#[handler]`
+/// on a method. With one attribute the method compiles:
+///
+/// ```
+/// use rsactor::{message_handlers, Actor, ActorRef};
+/// #[derive(Actor)]
+/// struct A(u32);
+/// struct M;
+/// #[message_handlers]
+/// impl A {
+///     #[handler(no_log)]
+///     async fn h(&mut self, _: M, _: &ActorRef<Self>) -> Result<u32, u32> { Ok(self.0) }
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Rejected with "duplicate `#[handler]` attribute". Before the check only the
+/// first attribute was read, so this compiled and ignored the `no_log`.
+///
+/// ```compile_fail
+/// use rsactor::{message_handlers, Actor, ActorRef};
+/// #[derive(Actor)]
+/// struct A(u32);
+/// struct M;
+/// #[message_handlers]
+/// impl A {
+///     #[handler]
+///     #[handler(no_log)]
+///     async fn h(&mut self, _: M, _: &ActorRef<Self>) -> Result<u32, u32> { Ok(self.0) }
+/// }
+/// # fn main() {}
+/// ```
+#[cfg(doctest)]
+struct DuplicateHandlerDoctests;

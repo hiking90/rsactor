@@ -263,6 +263,92 @@ async fn subscribe_idle_fails_once_kill_began() {
     assert!(result.was_killed());
 }
 
+/// The actor looks for `kill()` before it takes the next subscription, so other
+/// threads that keep subscribing cannot postpone it.
+#[tokio::test]
+async fn kill_is_not_postponed_by_incoming_subscriptions() {
+    const THREADS: usize = 4;
+    let _serial = serial_lock().lock().await;
+
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    let opts = SpawnOptions::new().with_idle();
+    let (actor_ref, handle) =
+        spawn_with_options::<SlowStopActor>((entered.clone(), proceed.clone()), opts);
+
+    // The actor shares this thread, so it does not run before the first await.
+    // Until then the queue fills up, and only the actor can make room in it.
+    let subscribe = |actor_ref: &ActorRef<SlowStopActor>| {
+        actor_ref
+            .subscribe_idle(futures::stream::pending::<()>())
+            .map_err(|rejected| rejected.error.is_retryable())
+    };
+    while subscribe(&actor_ref).is_ok() {}
+    actor_ref.kill();
+
+    let started = Arc::new(std::sync::Barrier::new(THREADS + 1));
+    let subscribers: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let (actor_ref, started) = (actor_ref.clone(), started.clone());
+            std::thread::spawn(move || {
+                started.wait();
+                let mut accepted = 0;
+                // The bound only ends the test if the actor does not stop.
+                while accepted < 1000 {
+                    match subscribe(&actor_ref) {
+                        Ok(()) => accepted += 1,
+                        Err(true) => std::thread::yield_now(),
+                        Err(false) => break,
+                    }
+                }
+                accepted
+            })
+        })
+        .collect();
+    started.wait();
+
+    // on_stop has started: the idle-subscribe channel is closed by then.
+    entered.notified().await;
+    let accepted: usize = subscribers.into_iter().map(|t| t.join().unwrap()).sum();
+    assert_eq!(accepted, 0, "the actor took subscriptions after kill()");
+
+    proceed.notify_one();
+    let result = handle.await.unwrap();
+    assert!(result.was_killed());
+}
+
+/// An idle stream that always has an event does not keep the actor from yielding,
+/// so another task on the same thread gets to call `kill()`.
+#[test]
+fn kill_is_not_postponed_by_an_always_ready_idle_stream() {
+    // On its own thread, because the runtime never gets free if this fails.
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            let (entered, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            proceed.notify_one();
+            let opts = SpawnOptions::new().with_idle();
+            let (actor_ref, handle) = spawn_with_options::<SlowStopActor>((entered, proceed), opts);
+            actor_ref
+                .subscribe_idle(futures::stream::repeat(()))
+                .unwrap();
+            // The actor runs until it yields.
+            tokio::task::yield_now().await;
+            actor_ref.kill();
+            handle.await.unwrap()
+        });
+        let _ = done.send(result.was_killed());
+    });
+
+    let was_killed = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the actor kept the thread to itself");
+    assert!(was_killed);
+}
+
 // ---------------------------------------------------------------------------
 // First signal wins: a kill() arriving after a graceful stop began is not
 // observed — the actor completes the graceful stop with killed = false.

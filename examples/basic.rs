@@ -33,7 +33,7 @@ impl Actor for MyActor {
 
     // Called when the actor is started. Subscribes the two periodic streams that
     // drive the actor's idle work. Stream state (the next-tick instant) lives in
-    // the runtime's `SelectAll`, so ticks are never cancelled by message arrivals.
+    // the runtime's set of streams, so ticks are never cancelled by message arrivals.
     async fn on_start(
         initial: Self::Args,
         actor_ref: &ActorRef<Self>,

@@ -8,21 +8,24 @@
 //!   no dead letters recorded).
 //! - Priority bypass over a saturated regular mailbox.
 //! - `kill()` overtaking pending priority messages.
-//! - `stop()` draining the priority queue before `on_stop` while refusing new sends.
+//! - `stop()` processing a priority message that is already pending, and refusing
+//!   new priority sends by the time `on_stop` runs.
 //! - Round-trip `ask_priority` with downcast.
-//! - `ActorWeak::upgrade()` succeeding even when every strong priority sender is gone.
+//! - `ActorWeak::upgrade()` returning a reference with the priority channel exactly
+//!   as requested at spawn, and failing once the actor ended by ref-drop.
 //! - Blocking variants (`blocking_tell_priority`, `blocking_ask_priority`).
 //! - Mandatory-`Duration` timeout behavior on a wedged actor.
 //! - `capacity = 1` admission serialization between concurrent senders.
 
 use rsactor::{
-    dead_letter_count, message_handlers, spawn, spawn_with_options, Actor, ActorRef, Error,
-    SpawnOptions,
+    dead_letter_count, message_handlers, spawn, spawn_with_options, Actor, ActorRef, ActorResult,
+    ActorWeak, Error, SpawnOptions,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
 
 // The dead-letter counter is process-global. Any test that *reads* it
 // (`before`/`after` deltas) must not run concurrently with any test that
@@ -168,7 +171,7 @@ async fn default_spawn_has_no_priority_channel() {
 async fn tell_priority_on_disabled_actor_returns_not_enabled_error() {
     let _serial = dead_letter_serial_lock().lock().await;
 
-    let (actor_ref, _handle) = spawn::<CounterActor>(());
+    let (actor_ref, handle) = spawn::<CounterActor>(());
     let before = dead_letter_count();
 
     let err = actor_ref
@@ -189,13 +192,14 @@ async fn tell_priority_on_disabled_actor_returns_not_enabled_error() {
     );
 
     actor_ref.stop().await;
+    handle.await.unwrap();
 }
 
 #[tokio::test]
 async fn ask_priority_on_disabled_actor_returns_not_enabled_error() {
     let _serial = dead_letter_serial_lock().lock().await;
 
-    let (actor_ref, _handle) = spawn::<CounterActor>(());
+    let (actor_ref, handle) = spawn::<CounterActor>(());
     let before = dead_letter_count();
 
     let err = actor_ref
@@ -207,6 +211,7 @@ async fn ask_priority_on_disabled_actor_returns_not_enabled_error() {
     assert_eq!(dead_letter_count(), before);
 
     actor_ref.stop().await;
+    handle.await.unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -330,15 +335,82 @@ async fn kill_overtakes_pending_priority_messages() {
 
 // ---------------------------------------------------------------------------
 // stop() processes pending priority messages before on_stop, then refuses
-// new priority sends. The drain code path is also stress-tested below.
+// new priority sends. The refusal is checked while on_stop is still running;
+// a stress test below races priority sends against stop().
 // ---------------------------------------------------------------------------
+
+/// Stays inside `on_stop` until released, so a test can observe the channels
+/// between the stop-time priority drain and the end of the actor task.
+#[derive(Debug)]
+struct GatedStopActor {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Actor for GatedStopActor {
+    type Args = (Arc<Notify>, Arc<Notify>);
+    type Error = anyhow::Error;
+    type IdleEvent = ();
+
+    async fn on_start(
+        (entered, release): Self::Args,
+        _: &ActorRef<Self>,
+    ) -> std::result::Result<Self, Self::Error> {
+        Ok(GatedStopActor { entered, release })
+    }
+
+    async fn on_stop(
+        &mut self,
+        _: &ActorWeak<Self>,
+        _killed: bool,
+    ) -> std::result::Result<(), Self::Error> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+#[message_handlers]
+impl GatedStopActor {
+    #[handler]
+    async fn handle_priority(&mut self, _: PriorityMsg, _: &ActorRef<Self>) {}
+}
+
+#[tokio::test]
+async fn stop_closes_priority_channel_before_on_stop() {
+    // The refused send records a dead letter; serialize against the readers.
+    let _serial = dead_letter_serial_lock().lock().await;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let opts = SpawnOptions::new().with_priority();
+    let (actor_ref, handle) =
+        spawn_with_options::<GatedStopActor>((entered.clone(), release.clone()), opts);
+
+    actor_ref.stop().await;
+    entered.notified().await;
+
+    // The actor task is parked in on_stop and still owns its receivers, so the
+    // only thing that can have closed the priority channel is the stop-time
+    // drain. Without it this send is accepted into the empty slot.
+    let result = actor_ref.tell_priority(PriorityMsg, DEFAULT_TIMEOUT).await;
+    assert!(
+        matches!(result, Err(Error::Send { .. })),
+        "priority send during on_stop must be refused, got {result:?}"
+    );
+
+    release.notify_one();
+    handle.await.unwrap();
+}
 
 #[tokio::test]
 async fn priority_message_pending_at_stop_is_processed_before_on_stop() {
     // Note: in this happy-path scenario the priority message is consumed by
     // the normal priority `select!` arm (priority > regular bias), NOT by the
-    // close-then-drain code in the StopGracefully branch. The drain itself
-    // is exercised by `stop_drain_loop_processes_racing_priority_send` below.
+    // close-then-drain code in the StopGracefully branch. That branch's
+    // close() is checked by `stop_closes_priority_channel_before_on_stop`;
+    // `priority_sends_racing_stop_fail_only_with_send_or_timeout` races sends
+    // against it.
 
     let started = Arc::new(AtomicU32::new(0));
     let release = Arc::new(Notify::new());
@@ -368,27 +440,31 @@ async fn priority_message_pending_at_stop_is_processed_before_on_stop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stop_drain_loop_processes_racing_priority_send() {
-    // Genuinely exercises the close-then-drain code in the StopGracefully arm.
+async fn priority_sends_racing_stop_fail_only_with_send_or_timeout() {
+    // Races priority sends against the close-then-drain code in the
+    // StopGracefully arm.
     //
-    // The drain only fires for messages that land in the priority slot AFTER
+    // The drain only receives messages that land in the priority slot AFTER
     // the actor has already moved past the priority `select!` arm and entered
     // the regular-mailbox StopGracefully arm. That window only exists on a
     // multi-threaded runtime where the sender and the actor can race.
     //
     // Strategy: race many iterations. For each iteration spawn an actor, hold
-    // it on a regular handler, queue stop(), release, then immediately spawn
-    // a sender that hammers tell_priority. Across iterations the drain MUST
-    // sometimes fire (priority message arrives while actor is already in
-    // graceful-stop arm) and the contract holds in every case:
-    //   - tell_priority either succeeds (consumed by normal priority arm OR
-    //     by drain) or fails with Send (priority channel closed by drain).
-    //   - The actor terminates cleanly with priority_count counting all
-    //     accepted messages.
+    // it on a regular handler, queue stop(), spawn a sender that hammers
+    // tell_priority, then release the handler. Whether an iteration hits the
+    // window is up to the scheduler. Asserted in every iteration:
+    //   - tell_priority succeeds, times out on the capacity-1 slot, or fails
+    //     with Send; no other error.
+    //   - The actor terminates cleanly.
+    //
+    // Not asserted: that every accepted message was processed. A sender
+    // stalled between acquiring its permit and pushing the message can miss
+    // the drain's quiet window (see PRIORITY_DRAIN_QUIET_PERIOD).
     //
     // We additionally assert that across iterations at least one tell_priority
-    // observed Send (i.e. drain ran close() while a sender was racing). This
-    // confirms the drain branch is reachable, not dead code.
+    // observed Send, i.e. the senders kept sending past the shutdown. Send
+    // does not tell whether the drain or the end of the actor task closed the
+    // channel; `stop_closes_priority_channel_before_on_stop` checks the former.
     //
     // Caveats:
     // - Requires multi-threaded runtime (worker_threads >= 2). On a true
@@ -426,13 +502,12 @@ async fn stop_drain_loop_processes_racing_priority_send() {
         let sender = actor_ref.clone();
         let race = tokio::spawn(async move {
             let mut send_errors = 0u32;
-            let mut accepted = 0u32;
             for _ in 0..8 {
                 match sender
                     .tell_priority(PingPriority, Duration::from_millis(50))
                     .await
                 {
-                    Ok(()) => accepted += 1,
+                    Ok(()) => {}
                     Err(Error::Send { .. }) => send_errors += 1,
                     Err(Error::Timeout { .. }) => {
                         // capacity-1 contention — fine, skip
@@ -440,12 +515,12 @@ async fn stop_drain_loop_processes_racing_priority_send() {
                     Err(other) => panic!("unexpected error from racing send: {other:?}"),
                 }
             }
-            (accepted, send_errors)
+            send_errors
         });
 
         release.notify_one();
 
-        let (_accepted, send_errors) = race.await.unwrap();
+        let send_errors = race.await.unwrap();
         if send_errors > 0 {
             saw_post_close_send = true;
         }
@@ -458,8 +533,7 @@ async fn stop_drain_loop_processes_racing_priority_send() {
     assert!(
         saw_post_close_send,
         "across {ITERS} iterations of racing tell_priority vs stop(), at least one \
-         send should have observed the priority channel closed by the drain branch — \
-         this is what proves the drain code is reachable in production"
+         send should have observed the closed priority channel"
     );
 }
 
@@ -536,57 +610,38 @@ async fn tell_priority_timeout_on_wedged_actor_records_dead_letter() {
 }
 
 // ---------------------------------------------------------------------------
-// ActorWeak upgrade policy
+// ActorWeak upgrade
 // ---------------------------------------------------------------------------
 
-/// Wait until the lifecycle task has progressed past `on_start` and dropped
-/// its own clone of `actor_ref`. Without this, the lifecycle clone keeps the
-/// strong sender count at >= 1 even after the test drops its own priority
-/// sender, masking the upgrade-policy under test. A round-trip ask is the
-/// most reliable signal: receiving a reply implies the actor has reached the
-/// main loop, which means the lifecycle has executed its early `drop(actor_ref)`.
-async fn wait_for_lifecycle_settled<A>(actor_ref: &ActorRef<A>)
-where
-    A: Actor + rsactor::Message<GetCounts, Reply = (u32, u32)> + 'static,
-{
-    let _ = actor_ref.ask(GetCounts).await.unwrap();
+// Every strong ActorRef of an actor shares one set of channel senders, and
+// `ActorWeak::upgrade` returns another reference to that same set. The
+// upgraded reference therefore has the priority channel exactly when the
+// actor was spawned with it.
+
+#[tokio::test]
+async fn actor_weak_upgrade_keeps_priority_channel_requested_at_spawn() {
+    let opts = SpawnOptions::new().with_priority();
+    let (actor_ref, handle) = spawn_with_options::<CounterActor>((), opts);
+    let weak = ActorRef::downgrade(&actor_ref);
+
+    let upgraded = weak.upgrade().expect("a strong reference is still held");
+    assert!(upgraded.has_priority_channel());
+    upgraded
+        .tell_priority(PriorityMsg, DEFAULT_TIMEOUT)
+        .await
+        .expect("priority send through the upgraded reference");
+
+    upgraded.stop().await;
+    handle.await.unwrap();
 }
 
 #[tokio::test]
-async fn actor_weak_upgrade_succeeds_when_only_priority_strong_dropped() {
-    let opts = SpawnOptions::new().with_priority();
-    let (mut actor_ref, _handle) = spawn_with_options::<CounterActor>((), opts);
-
-    // Wait until the lifecycle's internal actor_ref clone is gone before we
-    // sample upgrade behavior. Otherwise we observe its strong sender too.
-    wait_for_lifecycle_settled(&actor_ref).await;
-
+async fn actor_weak_upgrade_has_no_priority_channel_when_not_requested() {
+    let (actor_ref, handle) = spawn::<CounterActor>(());
     let weak = ActorRef::downgrade(&actor_ref);
-    assert!(
-        actor_ref.has_priority_channel(),
-        "spawned with priority enabled"
-    );
 
-    // Drop ONLY the priority sender on this single ActorRef. The regular
-    // mailbox and terminate channels stay strong, so the actor remains alive.
-    actor_ref.drop_priority_sender_for_test();
-    assert!(
-        !actor_ref.has_priority_channel(),
-        "priority sender removed from this ActorRef"
-    );
-
-    // Upgrade must still succeed — priority is a secondary channel and only
-    // the mailbox + terminate channels gate liveness.
-    let upgraded = weak.upgrade().expect("actor should still be alive");
-
-    // The upgraded ref should also have priority disabled, because no strong
-    // priority sender exists anywhere to upgrade from.
-    assert!(
-        !upgraded.has_priority_channel(),
-        "upgrade() returns priority-disabled ActorRef when every strong priority sender is gone"
-    );
-
-    // And calling tell_priority on the upgraded ref must surface the config error.
+    let upgraded = weak.upgrade().expect("a strong reference is still held");
+    assert!(!upgraded.has_priority_channel());
     let err = upgraded
         .tell_priority(PriorityMsg, DEFAULT_TIMEOUT)
         .await
@@ -594,29 +649,23 @@ async fn actor_weak_upgrade_succeeds_when_only_priority_strong_dropped() {
     assert!(matches!(err, Error::PriorityChannelNotEnabled { .. }));
 
     upgraded.stop().await;
+    handle.await.unwrap();
 }
 
 #[tokio::test]
-async fn actor_weak_upgrade_preserves_priority_when_other_strong_alive() {
+async fn actor_weak_upgrade_fails_after_last_strong_ref_is_dropped() {
     let opts = SpawnOptions::new().with_priority();
-    let (mut actor_ref, _handle) = spawn_with_options::<CounterActor>((), opts);
-    wait_for_lifecycle_settled(&actor_ref).await;
-
+    let (actor_ref, handle) = spawn_with_options::<CounterActor>((), opts);
     let weak = ActorRef::downgrade(&actor_ref);
 
-    // Hold a SEPARATE clone with the priority sender intact, then drop priority
-    // on the original. Upgrade should still see priority alive.
-    let other_strong = actor_ref.clone();
-    actor_ref.drop_priority_sender_for_test();
+    // The actor task holds its own reference until `on_start` returns. Once
+    // that one is dropped too, the shared sender set is released and the actor
+    // terminates by ref-drop.
+    drop(actor_ref);
+    handle.await.unwrap();
 
-    let upgraded = weak.upgrade().expect("alive");
-    assert!(
-        upgraded.has_priority_channel(),
-        "priority sender survives in upgrade because another strong clone holds it"
-    );
-
-    drop(other_strong);
-    upgraded.stop().await;
+    assert!(weak.upgrade().is_none());
+    assert!(!weak.is_alive());
 }
 
 // ---------------------------------------------------------------------------
@@ -657,26 +706,63 @@ async fn blocking_ask_priority_returns_reply() {
     actor_ref.stop().await;
 }
 
-// Verify that the blocking priority variants can be called directly from an
-// async context on a multi-thread runtime. The block_in_place fast path
-// reuses the current runtime instead of spawning a separate thread and
-// runtime.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blocking_tell_priority_from_async_multi_thread_context() {
+/// Timeout of a blocking send that has to wait for the priority slot. The test
+/// frees the slot, so it elapses only if the send is broken.
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Spawns a `BlockingActor` that is parked in a handler, with one `PingPriority`
+/// in its priority slot. Until the returned `Notify` is notified, the actor
+/// cannot empty the slot.
+async fn spawn_parked_with_full_priority_slot() -> (
+    ActorRef<BlockingActor>,
+    JoinHandle<ActorResult<BlockingActor>>,
+    Arc<Notify>,
+) {
+    let started = Arc::new(AtomicU32::new(0));
+    let release = Arc::new(Notify::new());
     let opts = SpawnOptions::new().with_priority();
-    let (actor_ref, _handle) = spawn_with_options::<CounterActor>((), opts);
+    let (actor_ref, handle) =
+        spawn_with_options::<BlockingActor>((started.clone(), release.clone()), opts);
 
-    // Direct call from async context: would panic without the fast path
-    // if it went through the new-thread+new-runtime fallback in a way
-    // that tried to nest a runtime. The fast path makes it safe.
+    actor_ref.tell(BlockMe).await.unwrap();
+    while started.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
     actor_ref
-        .blocking_tell_priority(PriorityMsg, DEFAULT_TIMEOUT)
-        .expect("blocking_tell_priority from async ctx should succeed");
+        .tell_priority(PingPriority, ADMISSION_TIMEOUT)
+        .await
+        .unwrap();
 
-    let (_normal, priority) = actor_ref.ask(GetCounts).await.unwrap();
-    assert_eq!(priority, 1);
+    (actor_ref, handle, release)
+}
+
+// Verify that the blocking priority variants can be called directly from an
+// async context on a multi-thread runtime. When they have to wait, the calling
+// thread does so inside block_in_place instead of spawning a separate thread
+// and runtime.
+
+// blocking_tell_priority waits only when the priority slot is full. The runtime
+// has a single worker so that the call is certain to find it full: the worker
+// is running the calling task, so the task that releases the actor cannot start
+// before the call hands the worker over in block_in_place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn blocking_tell_priority_from_async_multi_thread_context() {
+    let (actor_ref, handle, release) = spawn_parked_with_full_priority_slot().await;
+
+    let sender = actor_ref.clone();
+    tokio::spawn(async move {
+        tokio::spawn(async move { release.notify_one() });
+        sender.blocking_tell_priority(PingPriority, ADMISSION_TIMEOUT)
+    })
+    .await
+    .expect("blocking_tell_priority from async ctx should not panic")
+    .expect("blocking_tell_priority from async ctx should succeed");
+
+    let processed = actor_ref.ask(GetPriorityCount).await.unwrap();
+    assert_eq!(processed, 2, "the message filling the slot and this one");
 
     actor_ref.stop().await;
+    handle.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -692,31 +778,53 @@ async fn blocking_ask_priority_from_async_multi_thread_context() {
     actor_ref.stop().await;
 }
 
-// On a current_thread runtime, blocking_*_priority cannot take the
-// block_in_place fast path and must fall back to spawning a dedicated
-// thread with a temporary runtime. These tests pin that behaviour.
-// Invoking from `tokio::task::spawn_blocking` lets the runtime's sole thread
-// yield and drive the actor while the blocking thread waits — calling
-// directly from async ctx (or via `std::thread::spawn(...).join()`) on a
-// current_thread runtime would deadlock the actor.
+// On a current_thread runtime, blocking_*_priority cannot wait with
+// block_in_place and must fall back to spawning a dedicated thread with a
+// temporary runtime. These tests pin that behaviour. blocking_ask_priority
+// always waits, blocking_tell_priority only when the priority slot is full.
+//
+// Invoking from `tokio::task::spawn_blocking` leaves the runtime's sole thread
+// free to drive the actor while the blocking thread waits. Other ways to call
+// from async ctx on a current_thread runtime:
+// - Directly: a call that has to wait panics ("Cannot block the current thread
+//   from within a runtime"). blocking_tell_priority returns Ok while the slot
+//   is empty.
+// - Via `std::thread::spawn(...).join()`: the join parks the thread that drives
+//   the actor, so a call that has to wait fails with Error::Timeout.
 
 #[tokio::test(flavor = "current_thread")]
 async fn blocking_tell_priority_on_current_thread_runtime() {
-    let opts = SpawnOptions::new().with_priority();
-    let (actor_ref, _handle) = spawn_with_options::<CounterActor>((), opts);
+    let (actor_ref, handle, release) = spawn_parked_with_full_priority_slot().await;
 
-    let actor_ref_clone = actor_ref.clone();
-    tokio::task::spawn_blocking(move || {
-        actor_ref_clone.blocking_tell_priority(PriorityMsg, DEFAULT_TIMEOUT)
-    })
-    .await
-    .expect("spawn_blocking task should not panic")
-    .expect("blocking_tell_priority on current_thread runtime should succeed");
+    let sender = actor_ref.clone();
+    let call = tokio::task::spawn_blocking(move || {
+        sender.blocking_tell_priority(PingPriority, ADMISSION_TIMEOUT)
+    });
 
-    let (_normal, priority) = actor_ref.ask(GetCounts).await.unwrap();
-    assert_eq!(priority, 1);
+    // The call must find the slot full, but nothing shows when it looks. So the
+    // actor is released at once, and the loop keeps the slot taken until the
+    // call has returned. Each send here queues for the slot in the same poll in
+    // which the previous one filled it, before the actor can run on this
+    // thread, and a slot the actor empties goes to the sender that has queued
+    // longest. The call gets the slot by queueing too, never by finding it free.
+    release.notify_one();
+    let mut sent = 1; // by spawn_parked_with_full_priority_slot
+    while !call.is_finished() {
+        actor_ref
+            .tell_priority(PingPriority, ADMISSION_TIMEOUT)
+            .await
+            .unwrap();
+        sent += 1;
+    }
+    call.await
+        .expect("spawn_blocking task should not panic")
+        .expect("blocking_tell_priority on current_thread runtime should succeed");
+
+    let processed = actor_ref.ask(GetPriorityCount).await.unwrap();
+    assert_eq!(processed, sent + 1, "all sent here and the call's one");
 
     actor_ref.stop().await;
+    handle.await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]

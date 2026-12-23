@@ -77,23 +77,23 @@ let uptime = actor_ref.uptime();
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `message_count` | `u64` | Total number of messages processed |
-| `avg_processing_time` | `Duration` | Average processing time per message |
-| `max_processing_time` | `Duration` | Maximum processing time observed |
+| `message_count` | `u64` | Total number of regular-mailbox messages processed |
+| `avg_processing_time` | `Duration` | Average processing time per regular-mailbox message |
+| `max_processing_time` | `Duration` | Maximum regular-mailbox processing time observed |
 | `priority_message_count` | `u64` | Total number of priority-channel messages processed |
 | `avg_priority_processing_time` | `Duration` | Average processing time per priority message |
 | `max_priority_processing_time` | `Duration` | Maximum priority-message processing time observed |
 | `uptime` | `Duration` | Time elapsed since actor started |
-| `last_activity` | `Option<SystemTime>` | Timestamp of last message processing completion |
+| `last_activity` | `Option<SystemTime>` | Timestamp of the last completed message (regular or priority) or idle event |
 
 ### ActorRef Metrics Methods
 
 | Method | Return Type | Description |
 |--------|-------------|-------------|
 | `metrics()` | `MetricsSnapshot` | Full metrics snapshot |
-| `message_count()` | `u64` | Number of messages processed |
-| `avg_processing_time()` | `Duration` | Average processing time |
-| `max_processing_time()` | `Duration` | Maximum processing time |
+| `message_count()` | `u64` | Number of regular-mailbox messages processed |
+| `avg_processing_time()` | `Duration` | Average regular-mailbox processing time |
+| `max_processing_time()` | `Duration` | Maximum regular-mailbox processing time |
 | `priority_message_count()` | `u64` | Number of priority-channel messages processed |
 | `avg_priority_processing_time()` | `Duration` | Average priority-message processing time |
 | `max_priority_processing_time()` | `Duration` | Maximum priority-message processing time |
@@ -183,8 +183,8 @@ During concurrent reads/writes, each underlying counter is read atomically, but 
 
 ### Overflow Protection
 
-- `total_processing_nanos` uses saturating addition to prevent overflow
 - Individual durations are capped at `u64::MAX` nanoseconds (~584 years)
+- The summed processing time is not capped: it wraps around once the sum exceeds the same limit
 
 ## Running the Example
 
@@ -193,7 +193,7 @@ During concurrent reads/writes, each underlying counter is read atomically, but 
 cargo run --example metrics_demo --features metrics
 
 # With tracing enabled
-RUST_LOG=debug cargo run --example metrics_demo --features "metrics tracing"
+cargo run --example metrics_demo --features "metrics tracing"
 ```
 
 ## Building Without the Feature Flag

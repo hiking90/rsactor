@@ -1,10 +1,15 @@
 // Copyright 2022 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::actor_ref::ActorRef;
+use crate::actor_ref::{ActorRef, ActorRefInner};
+use crate::mailbox::MailboxReceivers;
 use crate::{ActorFailure, ActorResult, ActorWeak, ControlSignal, MailboxMessage};
-use futures::stream::{BoxStream, SelectAll, StreamExt};
-use std::{fmt::Debug, future::Future};
+use futures::stream::{BoxStream, FuturesUnordered, Stream, StreamExt, StreamFuture};
+use std::ops::{Deref, DerefMut};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::{fmt::Debug, future::Future, sync::Weak};
 use tokio::sync::mpsc;
 use tracing::{debug, error, Instrument};
 
@@ -12,117 +17,149 @@ use tracing::{debug, error, Instrument};
 /// handler. Subscriptions are added via [`ActorRef::subscribe_idle`].
 pub(crate) type IdleEventStream<T> = BoxStream<'static, <T as Actor>::IdleEvent>;
 
+/// Recovers the typed stream from its form in the idle-subscribe channel
+/// (see [`ErasedIdleStream`](crate::ErasedIdleStream)).
+///
+/// # Panics
+///
+/// Panics if the box does not hold an `IdleEventStream<T>`. The only writer
+/// of an actor's idle-subscribe channel is `ActorRef::<T>::subscribe_idle`
+/// for that actor's own `T`, and it boxes exactly this type, so the box read
+/// back by actor `T` (or returned to the caller on a failed send) always does.
+pub(crate) fn unerase_idle_stream<T: Actor>(stream: crate::ErasedIdleStream) -> IdleEventStream<T> {
+    match stream.downcast::<IdleEventStream<T>>() {
+        Ok(stream) => *stream,
+        Err(_) => crate::actor_type_mismatch("an idle-event stream"),
+    }
+}
+
+/// Holds a value of a user's type that the actor task may drop while a panic is
+/// unwinding. A panic in the value's own `Drop` is then caught, because a second
+/// panic that escapes a `Drop` during an unwind aborts the process. Without an
+/// unwind in progress it propagates like any other panic.
+struct AbortGuard<V>(Option<V>);
+
+impl<V> AbortGuard<V> {
+    const HELD: &'static str = "only consuming or dropping the guard takes the value out";
+
+    fn new(value: V) -> Self {
+        AbortGuard(Some(value))
+    }
+
+    fn into_inner(mut self) -> V {
+        self.0.take().expect(Self::HELD)
+    }
+}
+
+impl<V> Deref for AbortGuard<V> {
+    type Target = V;
+
+    fn deref(&self) -> &V {
+        self.0.as_ref().expect(Self::HELD)
+    }
+}
+
+impl<V> DerefMut for AbortGuard<V> {
+    fn deref_mut(&mut self) -> &mut V {
+        self.0.as_mut().expect(Self::HELD)
+    }
+}
+
+impl<V> Drop for AbortGuard<V> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(self.0.take())));
+        }
+    }
+}
+
+impl<S: Stream + Unpin> Stream for AbortGuard<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        (**self).poll_next_unpin(cx)
+    }
+}
+
+/// The idle streams installed in an actor's runtime loop.
+///
+/// The set drops its streams in a loop that a panic in one stream's `Drop` ends,
+/// which leaks the others. This drops every one of them first and then re-raises
+/// the first panic. During an unwind there is none to re-raise: each
+/// [`AbortGuard`] has caught its own.
+///
+/// Not a `SelectAll`, which merges streams in the same way: before futures 0.3.15
+/// it gives no access to the streams it holds, and before 0.3.33 its `IntoIter`
+/// leaks memory for every stream that is pending.
+///
+/// Generic over the event type, not the actor type: actors with the same event
+/// type then share this code. The compiler can also merge the drop code of their
+/// task futures, but only if nothing else in it differs.
+struct IdleStreams<E>(FuturesUnordered<StreamFuture<AbortGuard<BoxStream<'static, E>>>>);
+
+impl<E> IdleStreams<E> {
+    fn push(&mut self, stream: BoxStream<'static, E>) {
+        self.0.push(AbortGuard::new(stream).into_future());
+    }
+
+    /// Waits for the next event of any stream and removes the streams that end
+    /// meanwhile. Returns `None` once no stream is left.
+    ///
+    /// Cancel-safe: a stream that yielded an event is back in the set before the
+    /// event is returned, with no await point in between.
+    async fn next(&mut self) -> Option<E> {
+        loop {
+            if let (Some(event), stream) = self.0.next().await? {
+                self.0.push(stream.into_future());
+                return Some(event);
+            }
+        }
+    }
+}
+
+impl<E> Drop for IdleStreams<E> {
+    fn drop(&mut self) {
+        let mut result = Ok(());
+        for slot in self.0.iter_mut().filter_map(StreamFuture::get_mut) {
+            // Still guarded, so that a panic during an unwind is caught.
+            let stream = AbortGuard(slot.0.take());
+            result = result.and(catch_unwind(AssertUnwindSafe(|| drop(stream))));
+        }
+        if let Err(panic) = result {
+            resume_unwind(panic);
+        }
+    }
+}
+
 /// Upper bound on how long the graceful-stop priority drain waits for one more
 /// message before concluding the channel is quiet.
 ///
 /// The drain (see the `StopGracefully` arm in [`run_actor_lifecycle`]) must use
 /// `recv()` rather than `try_recv()` to observe sends from permits acquired
 /// before `close()`, but a bare `recv().await` can suffer a lost wakeup when a
-/// racing send is cancelled around `close()` (its briefly-held permit is
-/// released without a receiver wake). Under prompt scheduling, one full quiet
+/// racing send is cancelled around `close()` (before tokio 1.53, its briefly-held
+/// permit is released without a receiver wake). Under prompt scheduling, one full quiet
 /// window with no delivery means no sender is mid-send: a granted permit is
 /// pushed synchronously in the same poll of its sender task, so a window that
 /// stays quiet has seen every deliverable message. The exception is a sender
-/// that holds a granted permit but is stalled past the window (e.g. blocking
-/// its worker) — its later push falls back to the best-effort dead-letter
-/// drain (see [`discard_queued_messages`]), matching that drain's documented
-/// "a send racing past the drain on an already-granted permit is missed"
-/// contract. The window is paid at most once per graceful stop, and only when
-/// the channel is already quiet or wedged by that race.
+/// that holds a granted permit but is stalled past the window (e.g. its thread
+/// is preempted) — its message is not processed but discarded, by the final
+/// drain or by the sender itself (see [`crate::mailbox`]). The window is paid at
+/// most once per graceful stop, and only if a permit is still outstanding when
+/// the channel runs empty.
 const PRIORITY_DRAIN_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Final-shutdown drain: closes every inbound channel and records a
-/// receiver-side dead letter for each message that was accepted into a
-/// mailbox but will never be processed.
+/// How many idle events the runtime loop dispatches before it yields to the
+/// Tokio scheduler (see the idle arm in [`run_actor_lifecycle`]).
 ///
-/// - `tell`-style envelopes (no reply channel) are silent losses — the sender
-///   already observed `Ok` — so each gets a
-///   [`DeadLetterReason`](crate::DeadLetterReason)`::DiscardedAtShutdown` record.
-/// - `ask` envelopes whose caller is still waiting are skipped: dropping
-///   their reply channel wakes the caller, which records its own
-///   `ReplyDropped` dead letter — recording here too would double-count.
-/// - `ask` envelopes whose reply channel is already **closed** are recorded
-///   here: a closed reply receiver proves the asking future is gone (e.g.
-///   cancelled by a `select!` drop or an expired `*_with_timeout` deadline
-///   after admission), so dropping the reply sender wakes nobody and no
-///   caller-side `ReplyDropped` record will ever exist. Note the timeout
-///   case has already left a caller-side `Timeout` record, so such a message
-///   carries two dead-letter records — one per perspective (caller: no reply
-///   in time; receiver: accepted message never processed). A plain
-///   cancellation leaves only this receiver-side record.
-/// - Queued-but-never-installed idle subscriptions are counted and logged at
-///   debug level; the streams' resources are released by the drop itself.
-///
-/// Uses `try_recv`, not `recv().await`: this runs after the loop has exited,
-/// only needs what is buffered, and must not park (see the priority-drain
-/// comments for the recv-after-close lost-wakeup hazard). A send racing past
-/// the drain on an already-granted permit is missed — recording is
-/// best-effort, as documented on `DiscardedAtShutdown`.
-fn discard_queued_messages<T: Actor>(
-    actor_id: crate::Identity,
-    receiver: &mut mpsc::Receiver<MailboxMessage<T>>,
-    priority_receiver: Option<&mut mpsc::Receiver<MailboxMessage<T>>>,
-    idle_subscribe_receiver: Option<&mut mpsc::Receiver<IdleEventStream<T>>>,
-) {
-    fn drain_one<T: Actor>(
-        actor_id: crate::Identity,
-        rx: &mut mpsc::Receiver<MailboxMessage<T>>,
-        tell_op: crate::Operation,
-        ask_op: crate::Operation,
-    ) {
-        rx.close();
-        while let Ok(msg) = rx.try_recv() {
-            if let MailboxMessage::Envelope {
-                payload,
-                reply_channel,
-                ..
-            } = msg
-            {
-                let operation = match &reply_channel {
-                    None => Some(tell_op),
-                    Some(tx) if tx.is_closed() => Some(ask_op),
-                    Some(_) => None,
-                };
-                if let Some(operation) = operation {
-                    crate::dead_letter::record_erased(
-                        actor_id,
-                        crate::dead_letter::DeadLetterReason::DiscardedAtShutdown,
-                        operation,
-                        payload.message_type_name(),
-                    );
-                }
-            }
-        }
-    }
-
-    drain_one(
-        actor_id,
-        receiver,
-        crate::Operation::Tell,
-        crate::Operation::Ask,
-    );
-    if let Some(rx) = priority_receiver {
-        drain_one(
-            actor_id,
-            rx,
-            crate::Operation::TellPriority,
-            crate::Operation::AskPriority,
-        );
-    }
-    if let Some(rx) = idle_subscribe_receiver {
-        rx.close();
-        let mut dropped = 0usize;
-        while rx.try_recv().is_ok() {
-            dropped += 1;
-        }
-        if dropped > 0 {
-            debug!("Actor {actor_id} dropped {dropped} idle subscription(s) queued at shutdown");
-        }
-    }
-}
+/// A yield costs far more than dispatching an event, so the interval spreads
+/// that cost over many events. A larger interval makes the other tasks on the
+/// same worker thread wait longer.
+const IDLE_EVENTS_PER_YIELD: u32 = 256;
 
 /// Owns every inbound channel receiver for the lifetime of the actor task and
-/// runs the final-shutdown drain ([`discard_queued_messages`]) when dropped.
+/// runs the final-shutdown drain ([`shut_down`](crate::mailbox::shut_down)) when
+/// dropped.
 ///
 /// Drop-based so the drain runs on **every** exit from
 /// [`run_actor_lifecycle`]: the normal control-flow returns, but also a panic
@@ -139,30 +176,29 @@ fn discard_queued_messages<T: Actor>(
 /// On the unwind path it also emits the only runtime record that names the
 /// actor whose task is ending by a panic: the standard panic hook prints the
 /// thread and location, not the actor, and does not go through `tracing`.
-pub(crate) struct LifecycleChannels<T: Actor> {
+pub(crate) struct LifecycleChannels {
     actor_id: crate::Identity,
-    receiver: mpsc::Receiver<MailboxMessage<T>>,
-    priority_receiver: Option<mpsc::Receiver<MailboxMessage<T>>>,
+    receivers: MailboxReceivers,
     terminate_receiver: mpsc::Receiver<ControlSignal>,
-    idle_subscribe_receiver: Option<mpsc::Receiver<IdleEventStream<T>>>,
+    /// Where the drain leaves the receivers for late senders. Weak, so that the
+    /// actor's own task does not keep the actor from stopping by ref-drop.
+    actor: Weak<ActorRefInner>,
 }
 
-impl<T: Actor> LifecycleChannels<T> {
+impl LifecycleChannels {
     pub(crate) fn new(
         actor_id: crate::Identity,
-        receiver: mpsc::Receiver<MailboxMessage<T>>,
-        priority_receiver: Option<mpsc::Receiver<MailboxMessage<T>>>,
+        receivers: MailboxReceivers,
         terminate_receiver: mpsc::Receiver<ControlSignal>,
-        idle_subscribe_receiver: Option<mpsc::Receiver<IdleEventStream<T>>>,
+        actor: Weak<ActorRefInner>,
     ) -> Self {
         #[cfg(test)]
         GUARDS_BUILT.with(|n| n.set(n.get() + 1));
         LifecycleChannels {
             actor_id,
-            receiver,
-            priority_receiver,
+            receivers,
             terminate_receiver,
-            idle_subscribe_receiver,
+            actor,
         }
     }
 }
@@ -174,19 +210,20 @@ thread_local! {
     static GUARDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl<T: Actor> Drop for LifecycleChannels<T> {
+impl Drop for LifecycleChannels {
     fn drop(&mut self) {
         // Closing the terminate channel signals shutdown completion to
         // observers; the drain then records dead letters for everything that
         // was accepted but never processed.
         self.terminate_receiver.close();
-        let mut drain = std::panic::AssertUnwindSafe(|| {
-            discard_queued_messages(
-                self.actor_id,
-                &mut self.receiver,
-                self.priority_receiver.as_mut(),
-                self.idle_subscribe_receiver.as_mut(),
-            )
+        // Only to release this task's waker (see `recv_now`): a `kill()` found
+        // here comes too late to have an effect.
+        let _ = crate::mailbox::recv_now(&mut self.terminate_receiver);
+        let receivers = std::mem::take(&mut self.receivers);
+        let actor = self.actor.upgrade();
+        let mailbox = actor.as_ref().map(|actor| &actor.mailbox);
+        let drain = std::panic::AssertUnwindSafe(|| {
+            crate::mailbox::shut_down(self.actor_id, receivers, mailbox)
         });
         if std::thread::panicking() {
             // Name the actor. `thread::panicking()` is true for any unwind in
@@ -224,7 +261,12 @@ macro_rules! run_with_actor_scope {
     ($actor_id:expr, $fut:expr) => {{
         #[cfg(feature = "deadlock-detection")]
         {
-            crate::CURRENT_ACTOR.scope($actor_id, $fut).await
+            // The `async` block puts the evaluation of `$fut` inside the scope.
+            // A hook written as a plain `fn` runs user code before it returns
+            // its future.
+            crate::CURRENT_ACTOR
+                .scope($actor_id, async { $fut.await })
+                .await
         }
         #[cfg(not(feature = "deadlock-detection"))]
         {
@@ -275,8 +317,8 @@ macro_rules! process_envelope {
         // Recorded only after the handler future returned normally. A panic
         // unwinds past this point and a cancellation (JoinHandle::abort, runtime
         // shutdown) drops the future at an `.await` before reaching it, so
-        // neither inflates the documented "successfully processed" counters —
-        // an RAII guard recorded cancelled messages as successes.
+        // neither is counted: the counters cover handlers that ran to
+        // completion.
         #[cfg(feature = "metrics")]
         $metrics.$record_fn(metrics_start.elapsed());
 
@@ -344,6 +386,10 @@ macro_rules! process_envelope {
 /// - An `ask` whose handler panicked, or that was still queued, fails with
 ///   [`Error::Receive`](crate::Error::Receive).
 /// - The runtime emits one `error!` record naming the actor.
+/// - A second panic in the `Drop` of the actor, an idle stream or a queued
+///   message is caught. One in the `Drop` of a value belonging to the panicking
+///   call itself, such as its `args`, message, event or reply, aborts the
+///   process.
 ///
 /// Under `panic = "abort"` the process ends at the panic and none of this runs.
 ///
@@ -427,13 +473,10 @@ pub trait Actor: Sized + Send + 'static {
     ///
     /// # Panics
     ///
-    /// `Some(0)` panics at spawn time, like a zero capacity passed at the
-    /// spawn site. So does a value above [`tokio::sync::Semaphore::MAX_PERMITS`],
+    /// When no capacity is passed at the spawn site, `Some(0)` panics at spawn
+    /// time, like a zero capacity passed there. So does a value above
+    /// [`tokio::sync::Semaphore::MAX_PERMITS`],
     /// the largest capacity a Tokio mpsc channel accepts.
-    /// The check is a runtime assert rather than a compile-time one: a
-    /// compile-time check on a trait constant is a post-monomorphization
-    /// const error, which `cargo check` does not report — it would surface
-    /// only in `cargo build`.
     const MAILBOX_CAPACITY: Option<usize> = None;
 
     /// Called when the actor is started. This is required for actor creation.
@@ -539,8 +582,8 @@ pub trait Actor: Sized + Send + 'static {
     /// Handler invoked for each event yielded by streams subscribed via
     /// [`ActorRef::subscribe_idle`](crate::actor_ref::ActorRef::subscribe_idle).
     ///
-    /// The runtime owns a [`SelectAll`](futures::stream::SelectAll) of every subscribed
-    /// stream and polls it as one branch of its `select!` loop. When any stream yields an
+    /// The runtime owns every subscribed stream, merges them into one, and polls that as
+    /// one branch of its `select!` loop. When any stream yields an
     /// event, `on_idle` is called with `&mut self` and full mutable access to actor state —
     /// no concurrent borrow with message handlers, no surprise cancellation of work in
     /// progress. A returned `Err` terminates the actor with
@@ -567,6 +610,10 @@ pub trait Actor: Sized + Send + 'static {
     /// have *lower* priority than messages — high message throughput can starve idle
     /// processing. This mirrors the previous `on_run` semantics. If you need strict
     /// fairness, send self-tells from a separate task instead.
+    ///
+    /// With tokio older than 1.44 the order has an exception: each time the actor's task
+    /// has used up its cooperative budget, up to 256 idle events can run ahead of a
+    /// `kill()` and of waiting messages.
     ///
     /// # Common patterns
     ///
@@ -610,8 +657,8 @@ pub trait Actor: Sized + Send + 'static {
     ///
     /// `on_idle` is **only driven when the actor is spawned with the idle channel enabled**
     /// via [`SpawnOptions::with_idle`](crate::SpawnOptions::with_idle). The channel is off by
-    /// default so that actors which never use idle events do not pay for an extra always-active
-    /// branch in the runtime's `select!` loop. Without it,
+    /// default so that actors which never use idle events neither allocate it nor poll it on
+    /// every iteration of the runtime's `select!` loop. Without it,
     /// [`subscribe_idle`](crate::ActorRef::subscribe_idle) fails with an
     /// [`IdleSubscribeError`](crate::IdleSubscribeError) carrying
     /// [`Error::IdleChannelNotEnabled`](crate::Error::IdleChannelNotEnabled) and this method is
@@ -650,16 +697,14 @@ pub trait Actor: Sized + Send + 'static {
     /// [`Message::on_tell_result`](crate::Message::on_tell_result) for a `tell`, and the
     /// runtime loop continues to the next message — so `on_stop` still runs at the
     /// eventual stop/kill. This does **not** extend to
-    /// [`on_idle`](Actor::on_idle), whose `Err` does stop the actor (and then runs
-    /// `on_stop`, reported as [`FailurePhase::OnIdle`](crate::FailurePhase::OnIdle), or as
-    /// [`FailurePhase::OnIdleThenOnStop`](crate::FailurePhase::OnIdleThenOnStop) if that
-    /// `on_stop` also fails).
+    /// [`on_idle`](Actor::on_idle), whose `Err` does stop the actor.
     ///
     /// The result of this method affects the final [`ActorResult`](crate::ActorResult) returned when awaiting the join handle.
     ///
     /// The `killed` parameter indicates how the actor is being stopped:
-    /// - `killed = false`: The actor is stopping gracefully (via `stop()` call)
     /// - `killed = true`: The actor is being forcefully terminated (via `kill()` call)
+    /// - `killed = false`: Every other case: a `stop()` call, every strong reference
+    ///   dropped, or an [`on_idle`](Actor::on_idle) error
     ///
     /// Cleanup operations that should be performed regardless of how the actor terminates
     /// should be implemented as a `Drop` implementation on the actor struct instead.
@@ -748,19 +793,6 @@ pub trait Message<T: Send + 'static>: Actor {
     /// `Result<T, E>` return type (where `E: Display`), an override is automatically
     /// generated that logs errors via `tracing::error!`.
     ///
-    /// # `Display` bound enforcement
-    ///
-    /// The generated `tracing::error!("...: {}", e)` implicitly requires `E: Display`.
-    /// Since `E` is embedded inside `Self::Reply = Result<T, E>`, a `where E: Display`
-    /// clause cannot be added directly on a trait method override. In the
-    /// `#[handler(result)]` + type alias case, the proc macro cannot know the concrete
-    /// `E` type at all, making an explicit bound fundamentally impossible.
-    ///
-    /// Therefore, implicit enforcement via the `{}` format specifier is adopted.
-    /// If `E` does not implement `Display`, the compiler emits
-    /// `` `MyError` doesn't implement `std::fmt::Display` ``
-    /// which is clear enough for the user to diagnose immediately.
-    ///
     /// # Automatic generation
     ///
     /// The `#[handler]` macro generates an override when:
@@ -836,20 +868,22 @@ pub trait Message<T: Send + 'static>: Actor {
 pub(crate) async fn run_actor_lifecycle<T: Actor>(
     args: T::Args,
     actor_ref: ActorRef<T>,
-    mut chans: LifecycleChannels<T>,
+    mut chans: LifecycleChannels,
 ) -> ActorResult<T> {
-    // The subscribe channel is `None` when the actor was spawned without
-    // `SpawnOptions::with_idle()` — its select arm then resolves to `pending()`
-    // and costs nothing. When present, it mirrors the priority-channel
-    // close-detection pattern: once all strong senders drop and `recv()`
-    // returns None, it is replaced with `None` so the arm becomes pending and
-    // does not busy-loop. Normal shutdown still propagates via the mailbox arm.
     let actor_id = actor_ref.identity();
 
     // The receivers live inside the drop guard `chans`, so the shutdown
     // drain runs on every exit — normal returns, handler panics, and task
-    // cancellation alike. No explicit drain calls are needed (or present) on
-    // the return paths below.
+    // cancellation alike.
+    //
+    // The return paths below still drop `chans`, and before it the idle streams,
+    // by hand. Both drops run user code (a queued message's or a stream's `Drop`).
+    // If that panicked after the return value was built, the value would leak
+    // (rust-lang/rust#47949), and the actor's own `Drop` would never run.
+    //
+    // The unwind of such a panic, or of one in a hook or a handler, drops the
+    // user's values this function still owns: the actor, the errors and the idle
+    // streams. Each is kept in an `AbortGuard` from the moment it arrives.
 
     #[cfg(feature = "tracing")]
     let on_start_span = tracing::debug_span!("actor_on_start");
@@ -861,13 +895,18 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
         T::on_start(args, &actor_ref).instrument(on_start_span)
     ) {
         Ok(actor) => {
+            let actor = AbortGuard::new(actor);
             debug!("Actor {actor_id} on_start completed successfully.");
             actor
         }
         Err(e) => {
-            error!("Actor {actor_id} on_start failed: {e}");
+            let e = AbortGuard::new(e);
+            error!("Actor {actor_id} on_start failed: {}", *e);
+            drop(chans);
             return ActorResult::Failed {
-                failure: ActorFailure::OnStart { error: e },
+                failure: ActorFailure::OnStart {
+                    error: e.into_inner(),
+                },
                 killed: false,
             };
         }
@@ -876,7 +915,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
     // Anchor the metrics uptime baseline to on_start completion (the actor_ref
     // strong reference is still held here; it is dropped just below).
     #[cfg(feature = "metrics")]
-    actor_ref.metrics.mark_started();
+    actor_ref.inner.metrics.mark_started();
 
     debug!("Actor {actor_id} runtime starting - entering main processing loop.");
 
@@ -885,35 +924,41 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
     // actor_ref is dropped next, and both the message branches
     // (`process_envelope!`) and the idle branch record through this handle.
     #[cfg(feature = "metrics")]
-    let metrics = actor_ref.metrics.clone();
+    let metrics = actor_ref.inner.metrics.clone();
     drop(actor_ref); // Drop the strong reference to allow graceful shutdown detection
 
-    let mut killed = false;
+    // Set by the arm that breaks out of the loop.
+    let killed;
+
+    let MailboxReceivers {
+        regular,
+        priority,
+        idle_subscribe,
+    } = &mut chans.receivers;
+    let regular = regular
+        .as_mut()
+        .expect("only the shutdown drain removes the regular queue");
 
     // Aggregates every stream registered via `ActorRef::subscribe_idle`. New
-    // streams arrive on `idle_subscribe_receiver`; completed streams are removed
-    // automatically by `SelectAll`. The branch below carries an
-    // `if !idle_streams.is_empty()` guard as an optimization: without it,
-    // `SelectAll::next()` on an empty set resolves to `Poll::Ready(None)`
-    // immediately, the `Some(event)` pattern fails to match, and `select!`
-    // disables that branch for the remainder of the call — one wasted poll per
-    // loop iteration (not a busy-loop). The guard skips even that poll.
-    let mut idle_streams: SelectAll<IdleEventStream<T>> = SelectAll::new();
-
-    // Drain any subscriptions queued during `on_start`. The subscribe arm in
-    // the main loop would install them one per select! iteration; doing this
-    // synchronously up front means the very first iteration can already
-    // service idle events and avoids N round-trips through the select! when
-    // `on_start` calls `subscribe_idle` N times.
-    if let Some(rx) = chans.idle_subscribe_receiver.as_mut() {
-        while let Ok(stream) = rx.try_recv() {
-            idle_streams.push(stream);
-        }
-    }
+    // streams arrive on `idle_subscribe`; completed streams are removed by
+    // `IdleStreams::next`.
+    let mut idle_streams = IdleStreams::<T::IdleEvent>(FuturesUnordered::new());
+    let mut idle_events_since_yield = 0;
 
     // Main actor processing loop. The `tokio::select!` is `biased` with this
     // priority order: termination signals → priority mailbox → new idle
     // subscriptions → regular mailbox → idle events.
+    //
+    // Streams subscribed during `on_start` are therefore installed before the
+    // first regular message and the first idle event. Draining them in a loop
+    // of their own up here would postpone `kill()` for as long as other threads
+    // keep subscribing, and would not yield to the runtime meanwhile.
+    //
+    // The priority and idle-subscribe arms receive `None` when the queue was not
+    // enabled at spawn, or when the last strong reference is being dropped. The
+    // pattern then does not match and `select!` skips the arm for the rest of
+    // the call. In the second case the regular queue loses its sender in the same
+    // drop, and its arm ends the loop.
     loop {
         tokio::select! {
             // Handle termination signals with highest priority using biased selection
@@ -940,8 +985,9 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                 // subscribe channel now so concurrent subscribe_idle calls fail
                 // fast with Error::Send instead of returning Ok for a stream
                 // that would be silently discarded. (A call racing this close
-                // can still slip through; the shutdown drain logs those.)
-                if let Some(rx) = chans.idle_subscribe_receiver.as_mut() {
+                // can still slip through; its stream is discarded, see
+                // `crate::mailbox`.)
+                if let Some(rx) = idle_subscribe.as_mut() {
                     rx.close();
                 }
 
@@ -955,9 +1001,15 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                     actor_id,
                     actor.on_stop(&actor_weak, killed).instrument(on_stop_span)
                 ) {
-                    error!("Actor {actor_id} on_stop failed during termination: {e}");
+                    let e = AbortGuard::new(e);
+                    error!("Actor {actor_id} on_stop failed during termination: {}", *e);
+                    drop(idle_streams);
+                    drop(chans);
                     return ActorResult::Failed {
-                        failure: ActorFailure::OnStop { actor, error: e },
+                        failure: ActorFailure::OnStop {
+                            actor: actor.into_inner(),
+                            error: e.into_inner(),
+                        },
                         killed,
                     };
                 }
@@ -965,19 +1017,12 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
             }
 
             // Process priority messages with higher priority than the regular mailbox.
-            // When the priority channel is disabled (`None`), this branch becomes a
-            // never-ready future and is effectively skipped on every iteration.
-            maybe_priority = async {
-                match chans.priority_receiver.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending::<Option<MailboxMessage<T>>>().await,
-                }
-            } => {
-                match maybe_priority {
-                    Some(MailboxMessage::Envelope { payload, reply_channel, actor_ref, ask_edge: _ask_edge }) => {
+            Some(message) = async { priority.as_mut()?.recv().await } => {
+                match message {
+                    MailboxMessage::Envelope { payload, reply_channel, actor_ref, ask_edge: _ask_edge } => {
                         process_envelope!(
                             actor_id = actor_id,
-                            actor = actor,
+                            actor = *actor,
                             payload = payload,
                             reply_channel = reply_channel,
                             actor_ref = actor_ref,
@@ -989,7 +1034,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                         // after the reply was sent — removing the wait-for edge
                         // before the next message is processed.
                     }
-                    Some(MailboxMessage::StopGracefully(_)) => {
+                    MailboxMessage::StopGracefully(_) => {
                         // Invariant: stop() only writes to the regular mailbox, never the
                         // priority channel. Hitting this arm would mean a future change
                         // started routing StopGracefully through priority too — flag it
@@ -1000,15 +1045,6 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                              priority channel must only carry Envelope variants"
                         );
                     }
-                    None => {
-                        // All strong priority senders were dropped. A closed receiver
-                        // returns Ready(None) on every poll, which would busy-loop the
-                        // priority branch forever. Disable the branch by clearing the
-                        // receiver — subsequent iterations hit the `None` arm of the
-                        // async block above and resolve to `pending()`. The actor stays
-                        // alive on the regular mailbox until normal termination.
-                        chans.priority_receiver = None;
-                    }
                 }
             }
 
@@ -1017,34 +1053,19 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
             // loop runs the first time) or from a message handler that just
             // completed. Polling this branch ahead of the regular mailbox
             // ensures freshly-added streams are active before the next message
-            // is processed. When the channel closes (all `ActorRef`/`ActorWeak`
-            // strong senders dropped) we set the option to None so the branch
-            // becomes pending — graceful termination then propagates via the
-            // mailbox arm below.
-            maybe_subscription = async {
-                match chans.idle_subscribe_receiver.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending::<Option<IdleEventStream<T>>>().await,
-                }
-            } => {
-                match maybe_subscription {
-                    Some(stream) => {
-                        idle_streams.push(stream);
-                    }
-                    None => {
-                        chans.idle_subscribe_receiver = None;
-                    }
-                }
+            // is processed.
+            Some(stream) = async { idle_subscribe.as_mut()?.recv().await } => {
+                idle_streams.push(unerase_idle_stream::<T>(stream));
             }
 
             // Process incoming messages from the actor's mailbox
             // Messages can be: regular message envelopes or graceful stop signals
-            maybe_message = chans.receiver.recv() => {
+            maybe_message = regular.recv() => {
                 match maybe_message {
                     Some(MailboxMessage::Envelope { payload, reply_channel, actor_ref, ask_edge: _ask_edge }) => {
                         process_envelope!(
                             actor_id = actor_id,
-                            actor = actor,
+                            actor = *actor,
                             payload = payload,
                             reply_channel = reply_channel,
                             actor_ref = actor_ref,
@@ -1057,7 +1078,22 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                         // before the next message is processed.
                     }
                     msg @ (Some(MailboxMessage::StopGracefully(_)) | None) => {
+                        // A `kill()` that came before the stop signal, or before the
+                        // drop of the last reference, wins. It is not observed yet if
+                        // both happened after this `select!` polled the terminate arm.
+                        //
+                        // Nor is it in the queue yet if it left the signal to a
+                        // `kill()` on another thread. That one borrows a reference
+                        // until its signal is queued, so `None` needs no such check.
+                        killed = matches!(
+                            crate::mailbox::recv_now(&mut chans.terminate_receiver),
+                            Some(Some(_))
+                        ) || matches!(
+                            &msg,
+                            Some(MailboxMessage::StopGracefully(actor)) if actor.kill_in_progress()
+                        );
                         match &msg {
+                            _ if killed => debug!("Actor termination via kill() method"),
                             Some(_) => debug!("Actor termination: explicit graceful stop"),
                             None => debug!("Actor termination: all strong refs dropped"),
                         }
@@ -1066,11 +1102,12 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                         // the subscribe channel now so concurrent subscribe_idle
                         // calls fail fast with Error::Send instead of returning
                         // Ok for a stream that would be silently discarded.
-                        if let Some(rx) = chans.idle_subscribe_receiver.as_mut() {
+                        if let Some(rx) = idle_subscribe.as_mut() {
                             rx.close();
                         }
 
-                        // Drain any priority messages already enqueued before stopping.
+                        // Unless killed, drain any priority messages already enqueued
+                        // before stopping.
                         // close() refuses *new* priority sends (they get Closed errors
                         // and are recorded as dead letters), but tokio documents that a
                         // sender which already acquired a `Permit` — and `send().await`
@@ -1078,17 +1115,17 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                         // close(). `recv()` is the only drain that observes those
                         // in-flight permit sends: it returns `None` only once the buffer
                         // is empty *and* every outstanding permit has been consumed. A
-                        // `try_recv()` loop here would race with a permit holder and
-                        // silently drop its message without a dead letter.
-                        if let Some(rx) = chans.priority_receiver.as_mut() {
+                        // `try_recv()` loop here would race with a permit holder, whose
+                        // message would then be discarded instead of processed.
+                        if let Some(rx) = priority.as_mut().filter(|_| !killed) {
                             rx.close();
                             loop {
                                 // A bare `recv().await` here can park forever: a
                                 // sender whose `send().await` is cancelled (its
                                 // timeout fires) right around close() briefly
                                 // holds — then silently releases — the channel
-                                // permit, and tokio does not wake the receiver on
-                                // that release. With the caller still holding an
+                                // permit, and tokio before 1.53 does not wake the
+                                // receiver on that release. With the caller still holding an
                                 // ActorRef (so the channel never fully closes),
                                 // the lost wakeup becomes a deadlock. The bounded
                                 // wait converts it into drain completion, which
@@ -1108,7 +1145,7 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                                     MailboxMessage::Envelope { payload, reply_channel, actor_ref, ask_edge: _ask_edge } => {
                                         process_envelope!(
                                             actor_id = actor_id,
-                                            actor = actor,
+                                            actor = *actor,
                                             payload = payload,
                                             reply_channel = reply_channel,
                                             actor_ref = actor_ref,
@@ -1131,20 +1168,27 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                             }
                         }
 
-                        // Call on_stop for graceful stop scenario
+                        // Call on_stop for graceful stop scenario, or for the kill found above
                         #[cfg(feature = "tracing")]
-                        let on_stop_span = tracing::debug_span!("actor_on_stop", killed = false);
+                        let on_stop_span = tracing::debug_span!("actor_on_stop", killed);
                         #[cfg(not(feature = "tracing"))]
                         let on_stop_span = tracing::Span::none();
 
                         if let Err(e) = run_with_actor_scope!(
                             actor_id,
-                            actor.on_stop(&actor_weak, false).instrument(on_stop_span)
+                            actor.on_stop(&actor_weak, killed).instrument(on_stop_span)
                         ) {
-                            error!("Actor {actor_id} on_stop failed during graceful stop: {e}");
+                            let e = AbortGuard::new(e);
+                            let how = if killed { "termination" } else { "graceful stop" };
+                            error!("Actor {actor_id} on_stop failed during {how}: {}", *e);
+                            drop(idle_streams);
+                            drop(chans);
                             return ActorResult::Failed {
-                                failure: ActorFailure::OnStop { actor, error: e },
-                                killed: false,
+                                failure: ActorFailure::OnStop {
+                                    actor: actor.into_inner(),
+                                    error: e.into_inner(),
+                                },
+                                killed,
                             };
                         }
 
@@ -1154,9 +1198,9 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
             }
 
             // Dispatch one event from the merged set of subscribed idle streams
-            // to the actor's `on_idle` handler. The `if !idle_streams.is_empty()`
+            // to the actor's `on_idle` handler. The `if !idle_streams.0.is_empty()`
             // guard is an optimization, not a correctness requirement: on an
-            // empty set `SelectAll::next()` resolves to `Poll::Ready(None)`
+            // empty set `IdleStreams::next()` resolves to `Poll::Ready(None)`
             // immediately, the `Some(event)` pattern fails to match, and
             // `select!` merely disables this branch for the remainder of the
             // current call — costing one wasted poll per loop iteration. The
@@ -1164,8 +1208,8 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
             //
             // Each underlying stream is responsible for its own cancel-safety.
             // Streams that complete (return None) are removed from the set
-            // automatically by `SelectAll`.
-            Some(event) = idle_streams.next(), if !idle_streams.is_empty() => {
+            // by `IdleStreams::next`.
+            Some(event) = idle_streams.next(), if !idle_streams.0.is_empty() => {
                 #[cfg(feature = "tracing")]
                 let on_idle_span = tracing::debug_span!("actor_on_idle");
                 #[cfg(not(feature = "tracing"))]
@@ -1181,19 +1225,20 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
 
                 // Same recording discipline as process_envelope!: only after a
                 // normal Ok return, so failures and cancellations do not
-                // inflate the "successfully processed" counters.
+                // inflate the idle counters, which cover successful returns only.
                 #[cfg(feature = "metrics")]
                 if result.is_ok() {
                     metrics.record_idle_event(metrics_start.elapsed());
                 }
 
                 if let Err(e) = result {
-                    error!("Actor {actor_id} on_idle error: {e}");
+                    let e = AbortGuard::new(e);
+                    error!("Actor {actor_id} on_idle error: {}", *e);
 
                     // No further idle subscriptions will be installed: close the
                     // subscribe channel now so concurrent subscribe_idle calls
                     // fail fast instead of returning Ok for a discarded stream.
-                    if let Some(rx) = chans.idle_subscribe_receiver.as_mut() {
+                    if let Some(rx) = idle_subscribe.as_mut() {
                         rx.close();
                     }
 
@@ -1203,30 +1248,51 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
                     #[cfg(not(feature = "tracing"))]
                     let on_stop_span = tracing::Span::none();
 
-                    let failure = match run_with_actor_scope!(
+                    let stop_error = match run_with_actor_scope!(
                         actor_id,
                         actor.on_stop(&actor_weak, false).instrument(on_stop_span)
                     ) {
                         Err(stop_err) => {
+                            let stop_err = AbortGuard::new(stop_err);
                             error!(
-                                "Actor {actor_id} on_stop failed during on_idle error cleanup: {stop_err}"
+                                "Actor {actor_id} on_stop failed during on_idle error cleanup: {}",
+                                *stop_err
                             );
-                            ActorFailure::OnIdleThenOnStop {
-                                actor,
-                                error: e,
-                                stop_error: stop_err,
-                            }
+                            Some(stop_err)
                         }
-                        Ok(()) => ActorFailure::OnIdle { actor, error: e },
+                        Ok(()) => None,
                     };
 
-                    // `killed` is necessarily false here: the only assignment to
-                    // true happens in the terminate arm, which returns or breaks
-                    // out of the loop before this arm can run again.
+                    // Reported as `killed: false` even if a `kill()` is waiting by
+                    // now: the error ended the actor (see `ActorResult::Failed`).
+                    drop(idle_streams);
+                    drop(chans);
+                    let (actor, error) = (actor.into_inner(), e.into_inner());
                     return ActorResult::Failed {
-                        failure,
+                        failure: match stop_error {
+                            Some(stop_error) => ActorFailure::OnIdleThenOnStop {
+                                actor,
+                                error,
+                                stop_error: stop_error.into_inner(),
+                            },
+                            None => ActorFailure::OnIdle { actor, error },
+                        },
                         killed: false,
                     };
+                }
+
+                // The yield is for the other tasks on this worker thread: streams
+                // that are always ready would otherwise keep this task from ever
+                // yielding, and none of them would run. This actor's own `kill()`
+                // and messages do not need it, because the arms above are checked
+                // before every idle event. The exception is tokio before 1.44:
+                // once the task's coop budget is used up, every `recv()` above
+                // stays pending until the task yields, and `select!` did not
+                // check the budget.
+                idle_events_since_yield += 1;
+                if idle_events_since_yield == IDLE_EVENTS_PER_YIELD {
+                    idle_events_since_yield = 0;
+                    tokio::task::yield_now().await;
                 }
             }
         }
@@ -1237,14 +1303,22 @@ pub(crate) async fn run_actor_lifecycle<T: Actor>(
     // were accepted but never processed) — shared with every early-return and
     // unwind path above.
     debug!("Actor {actor_id} lifecycle completed - exiting runtime loop.");
+    drop(idle_streams);
+    drop(chans);
 
     // Return the final actor state - successful completion
-    ActorResult::Completed { actor, killed }
+    ActorResult::Completed {
+        actor: actor.into_inner(),
+        killed,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
 
     struct Probe;
 
@@ -1277,5 +1351,151 @@ mod tests {
             before,
             "the drain guard must not exist when spawn panics for a missing runtime"
         );
+    }
+
+    /// Remembers the `killed` flag its `on_stop` got, and fails there if told to.
+    struct Stopping {
+        fail: bool,
+        messages: u32,
+        killed: Option<bool>,
+    }
+
+    impl Actor for Stopping {
+        type Args = bool;
+        type Error = &'static str;
+        type IdleEvent = ();
+
+        async fn on_start(
+            fail: bool,
+            _: &ActorRef<Self>,
+        ) -> std::result::Result<Self, &'static str> {
+            Ok(Stopping {
+                fail,
+                messages: 0,
+                killed: None,
+            })
+        }
+
+        async fn on_stop(
+            &mut self,
+            _: &ActorWeak<Self>,
+            killed: bool,
+        ) -> std::result::Result<(), &'static str> {
+            self.killed = Some(killed);
+            if self.fail {
+                Err("configured failure")
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Message<()> for Stopping {
+        type Reply = ();
+
+        async fn handle(&mut self, _: (), _: &ActorRef<Self>) {
+            self.messages += 1;
+        }
+    }
+
+    /// Runs the closure when the last clone of the waker made from it is dropped.
+    struct DropHook(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+    impl Wake for DropHook {
+        fn wake(self: Arc<Self>) {
+            drop(self);
+        }
+    }
+
+    impl Drop for DropHook {
+        fn drop(&mut self) {
+            if let Some(hook) = self.0.take() {
+                hook();
+            }
+        }
+    }
+
+    // The hook stands for another thread that calls `kill()` and then ends the
+    // actor in a different way, after the terminate arm was polled and before the
+    // regular arm finds something.
+    //
+    // `recv` on an empty queue replaces the waker left by the previous poll, and
+    // then looks at the queue once more. The regular queue is the last one polled,
+    // so the last clone of that waker is dropped there, between the two.
+    //
+    // In the `other_kill` case yet another thread is inside `kill()`: it has taken
+    // the slot of the terminate channel, but its signal is not in the queue.
+    #[test]
+    fn kill_wins_over_a_stop_or_ref_drop_that_follows_it() {
+        // Discarding the priority message records a dead letter.
+        let _counter = crate::dead_letter::lock_counter_for_test();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Tokio gives a task a budget of 128 operations per poll. The second look
+        // at the terminate queue has to work without any left.
+        for spent in 0..=128 {
+            for (stop, fail, other_kill) in [
+                (true, false, false),
+                (true, true, false),
+                (false, false, false),
+                (true, false, true),
+            ] {
+                let (mailbox, receivers) = crate::mailbox::channels(1, Some(1), None);
+                let (terminate_tx, terminate_rx) = mpsc::channel(1);
+                let _permit = other_kill.then(|| terminate_tx.clone().try_reserve_owned().unwrap());
+                let actor_ref = ActorRef::<Stopping>::new(
+                    crate::Identity::new(1, "Stopping"),
+                    mailbox,
+                    terminate_tx,
+                    #[cfg(feature = "metrics")]
+                    Arc::new(crate::metrics::MetricsCollector::new()),
+                );
+                let chans = LifecycleChannels::new(
+                    actor_ref.identity(),
+                    receivers,
+                    terminate_rx,
+                    Arc::downgrade(&actor_ref.inner),
+                );
+                let mut lifecycle = Box::pin(run_actor_lifecycle(fail, actor_ref.clone(), chans));
+
+                let hook = DropHook(Some(Box::new(move || {
+                    actor_ref.kill();
+                    if stop {
+                        let sent = tokio::task::unconstrained(async {
+                            let timeout = std::time::Duration::from_secs(1);
+                            actor_ref.tell_priority((), timeout).await.unwrap();
+                            actor_ref.stop().await;
+                        });
+                        sent.now_or_never().expect("both queues have room");
+                    }
+                    drop(actor_ref);
+                })));
+                let waker = Waker::from(Arc::new(hook));
+                let first_poll = lifecycle.as_mut().poll(&mut Context::from_waker(&waker));
+                assert!(first_poll.is_pending());
+                drop(waker);
+
+                let result = runtime.block_on(async {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    for _ in 0..spent {
+                        tx.send(()).unwrap();
+                        rx.recv().await.unwrap();
+                    }
+                    tokio::time::timeout(std::time::Duration::from_secs(10), lifecycle)
+                        .await
+                        .expect("the hook ends the actor")
+                });
+                let case =
+                    format!("spent {spent}, stop {stop}, fail {fail}, other kill {other_kill}");
+                assert!(result.was_killed(), "{case}");
+                assert_eq!(result.is_failed(), fail, "{case}");
+                let actor = result.into_actor().unwrap();
+                assert_eq!(actor.killed, Some(true), "{case}");
+                assert_eq!(actor.messages, 0, "{case}");
+            }
+        }
     }
 }

@@ -28,7 +28,7 @@ pub trait Message<T: Send + 'static>: Actor {
 
 ## Automatic Generation with `#[handler]`
 
-When using the `#[handler]` macro, `on_tell_result` is **automatically generated** if the return type is syntactically `Result<T, E>`. The generated code logs errors via `tracing::error!`.
+When using the `#[handler]` macro, `on_tell_result` is **automatically generated** if the return type is syntactically `Result<T, E>`. The generated code logs the error at `ERROR` level as `handler returned error: …`.
 
 ```rust
 #[message_handlers]
@@ -54,11 +54,11 @@ impl Message<DoWork> for MyActor {
     }
 
     fn on_tell_result(result: &Self::Reply, actor_ref: &ActorRef<Self>) {
-        if let Err(ref e) = result {
-            tracing::error!(
-                actor = %actor_ref.identity(),
-                message_type = %std::any::type_name::<DoWork>(),
-                "tell handler returned error: {}", e
+        if let Err(e) = result {
+            ::rsactor::__log_handler_error(
+                &actor_ref.identity(),
+                std::any::type_name::<DoWork>(),
+                e,
             );
         }
     }
@@ -143,7 +143,7 @@ impl MyActor {
 
 ## Display Bound on Error Type
 
-The generated `on_tell_result` uses `tracing::error!("...: {}", e)`, which requires `E: Display`.
+The generated `on_tell_result` passes the error to rsactor's logging function as `&dyn Display`, which requires `E: Display`.
 This is enforced implicitly — if `E` doesn't implement `Display`, the compiler emits:
 
 ```

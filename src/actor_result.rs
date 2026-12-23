@@ -8,7 +8,6 @@ use std::fmt::Debug;
 ///
 /// This enum is used to identify which lifecycle method of an actor
 /// caused a failure, enabling more precise error handling and debugging.
-/// Each phase corresponds to a specific method in the [`Actor`](crate::Actor) trait.
 ///
 /// Marked `#[non_exhaustive]` so a future lifecycle phase can be reported
 /// without breaking exhaustive matches — include a `_` arm when matching.
@@ -285,9 +284,6 @@ impl<T: Actor> ActorFailure<T> {
 /// # Ok(())
 /// # }
 /// ```
-///
-/// This enum is typically returned by actor supervision systems or when awaiting the
-/// completion of an actor's task.
 #[derive(Debug)]
 pub enum ActorResult<T: Actor> {
     /// Actor completed successfully and can be recovered.
@@ -306,7 +302,8 @@ pub enum ActorResult<T: Actor> {
     Failed {
         /// What failed, where, and what could be recovered.
         failure: ActorFailure<T>,
-        /// Whether the actor was killed (`true`) or was attempting to stop gracefully (`false`)
+        /// `true` only if the actor was terminated by [`kill()`](crate::ActorRef::kill);
+        /// `false` in every other case, including `on_start` and `on_idle` errors
         killed: bool,
     },
 }
@@ -410,8 +407,9 @@ impl<T: Actor> ActorResult<T> {
 
     /// Returns `true` if [`on_stop`](crate::Actor::on_stop) failed.
     ///
-    /// This covers both a failure during a normal shutdown
-    /// ([`FailurePhase::OnStop`]) and an `on_stop` failure while cleaning up
+    /// This covers both a failure while the actor was stopping, whether by
+    /// `stop()`, `kill()` or the drop of the last reference
+    /// ([`FailurePhase::OnStop`]), and an `on_stop` failure while cleaning up
     /// after an `on_idle` error ([`FailurePhase::OnIdleThenOnStop`]) —
     /// mirroring how [`is_runtime_failed()`](Self::is_runtime_failed) includes
     /// the composite phase. Use [`is_cleanup_failed()`](Self::is_cleanup_failed)

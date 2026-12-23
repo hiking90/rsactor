@@ -26,7 +26,6 @@ let metrics = actor_ref.metrics();
 println!("Message count: {}", metrics.message_count);
 println!("Avg processing time: {:?}", metrics.avg_processing_time);
 println!("Max processing time: {:?}", metrics.max_processing_time);
-println!("Error count: {}", metrics.error_count);
 println!("Uptime: {:?}", metrics.uptime);
 println!("Last activity: {:?}", metrics.last_activity);
 ```
@@ -37,7 +36,6 @@ println!("Last activity: {:?}", metrics.last_activity);
 let count = actor_ref.message_count();
 let avg = actor_ref.avg_processing_time();
 let max = actor_ref.max_processing_time();
-let errors = actor_ref.error_count();
 let uptime = actor_ref.uptime();
 let last = actor_ref.last_activity();
 ```

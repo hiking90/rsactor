@@ -9,7 +9,7 @@ Actors in `rsActor` are inherently asynchronous, thanks to their integration wit
 Consider an actor that, upon receiving a message, needs to perform an asynchronous HTTP request or a database query.
 
 ```rust
-use rsactor::{Actor, ActorRef, Message, impl_message_handler, spawn};
+use rsactor::{Actor, ActorRef, Message, spawn};
 use anyhow::Result;
 use log::info;
 use tokio::time::{sleep, Duration};
@@ -22,6 +22,7 @@ struct AsyncWorkerActor {
 impl Actor for AsyncWorkerActor {
     type Args = u32; // Worker ID
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(worker_id: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         info!("AsyncWorkerActor (id: {}, worker_id: {}) starting", actor_ref.identity(), worker_id);
@@ -61,8 +62,6 @@ impl Message<PerformAsyncTaskMsg> for AsyncWorkerActor {
     }
 }
 
-impl_message_handler!(AsyncWorkerActor, [PerformAsyncTaskMsg]);
-
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::init();
@@ -79,8 +78,8 @@ async fn main() -> Result<()> {
     let result2 = actor_ref.ask(task2).await?;
     info!("Main: Result 2: {}", result2);
 
-    actor_ref.stop().await?;
-    jh.await??;
+    actor_ref.stop().await;
+    jh.await?;
     Ok(())
 }
 

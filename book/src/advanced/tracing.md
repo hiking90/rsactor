@@ -8,7 +8,7 @@ Tracing in rsActor has two layers:
 
 1. **Core logging** (always available): `tracing::warn!`, `tracing::error!`, `tracing::debug!` for lifecycle events, dead letters, and errors. The `tracing` crate is a required dependency.
 
-2. **Instrumentation spans** (opt-in via `tracing` feature): `#[tracing::instrument]` attributes that create structured spans with timing and context for actor lifecycle and message processing.
+2. **Instrumentation spans** (opt-in via `tracing` feature): `#[tracing::instrument]` attributes that create structured spans with context for actor lifecycle and message processing. The feature also adds one `DEBUG` event per handled message with its processing time.
 
 ## Enabling Instrumentation
 
@@ -66,10 +66,10 @@ async fn main() {
 
 ```bash
 # Basic logging (always works)
-RUST_LOG=debug cargo run --example basic
+cargo run --example basic
 
 # With instrumentation spans
-RUST_LOG=debug cargo run --example tracing_demo --features tracing
+cargo run --example tracing_demo --features tracing
 ```
 
 ## Feature Flag Behavior
@@ -79,10 +79,10 @@ RUST_LOG=debug cargo run --example tracing_demo --features tracing
 | Default | Available | Disabled |
 | `features = ["tracing"]` | Available | Enabled |
 
-The `tracing` feature only controls `#[tracing::instrument]` attributes. Core logging via `tracing::warn!`, `tracing::error!`, etc. is always available regardless of feature flags.
+The `tracing` feature only controls the instrumentation spans and the processing-time event. Core logging via `tracing::warn!`, `tracing::error!`, etc. is always available regardless of feature flags.
 
 ## Running the Example
 
 ```bash
-RUST_LOG=debug cargo run --example tracing_demo --features tracing
+cargo run --example tracing_demo --features tracing
 ```

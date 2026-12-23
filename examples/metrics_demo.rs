@@ -6,12 +6,11 @@
 //! This example demonstrates the metrics system for tracking actor performance:
 //! - Message count
 //! - Processing time (average and maximum)
-//! - Error count
 //! - Uptime
 //! - Last activity timestamp
 //!
 //! Run with: `cargo run --example metrics_demo --features metrics`
-//! With tracing: `RUST_LOG=debug cargo run --example metrics_demo --features "metrics tracing"`
+//! With tracing: `cargo run --example metrics_demo --features "metrics tracing"`
 
 use rsactor::{message_handlers, spawn, Actor, ActorRef};
 use std::time::Duration;

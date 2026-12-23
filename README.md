@@ -56,7 +56,7 @@ Unlike broader frameworks like Actix, rsActor specializes exclusively in **local
 ### Key Advantages
 
 - **Simplicity First**: Minimal API surface with sensible defaults
-- **Type-Safe by Default**: `ActorRef<T>` ensures compile-time message validation with zero runtime overhead
+- **Type-Safe by Default**: `ActorRef<T>` rejects a message without a handler at compile time; at run time each message and reply is boxed, and the handler is called through dynamic dispatch
 - **Flexible Type Erasure**: Handler traits enable managing heterogeneous actor collections without sacrificing type safety
 - **Production-Ready Observability**: Integrated tracing and metrics support
 - **Mutex-Free Design**: No shared locks between actors - state is isolated within each actor
@@ -84,7 +84,7 @@ rsActor uses the `#[message_handlers]` attribute macro combined with `#[handler]
 
 - **Selective Processing**: Only methods marked with `#[handler]` are treated as message handlers.
 - **Clean Separation**: Regular methods can coexist with message handlers within the same `impl` block.
-- **Automatic Generation**: The macro automatically generates the necessary `Message` trait implementations and handler registrations.
+- **Automatic Generation**: The macro automatically generates the necessary `Message` trait implementations.
 - **Type Safety**: Message handler signatures are verified at compile time.
 - **Reduced Boilerplate**: Eliminates the need to manually implement `Message` traits.
 
@@ -228,12 +228,11 @@ Run any example with:
 cargo run --example <example_name>
 ```
 
-Every example installs a `tracing` subscriber, so `RUST_LOG` alone shows the
-framework's logs. Add the `tracing` feature to also get instrumentation spans
-and per-message timing:
+Every example installs a `tracing` subscriber, which shows the framework's
+logs (`priority_signal` shows warnings and errors only). Add the `tracing`
+feature to also get instrumentation spans and per-message timing:
 ```bash
-RUST_LOG=debug cargo run --example <example_name>
-RUST_LOG=debug cargo run --example <example_name> --features tracing
+cargo run --example <example_name> --features tracing
 ```
 
 ## Optional Features
@@ -243,8 +242,8 @@ RUST_LOG=debug cargo run --example <example_name> --features tracing
 `tracing` is a required dependency, so rsActor always emits its diagnostics:
 
 - `on_start` / `on_idle` / `on_stop` failures
-- Dead letters — messages never delivered, or accepted but never processed
-- Handler errors surfaced through the default `Message::on_tell_result`
+- Dead letters — messages not delivered or not processed, and `ask`s whose reply was not observed (after a timeout the handler may still have run)
+- Errors a handler returns for a `tell`, through the `Message::on_tell_result` override that `#[handler]` generates; the default method logs nothing
 
 Install a `tracing` subscriber to see them; nothing else is needed.
 
@@ -270,7 +269,9 @@ env_logger = "0.11"
 
 ```rust,ignore
 fn main() {
-    env_logger::init();
+    // Without `RUST_LOG`, env_logger shows only errors unless told otherwise.
+    let env = env_logger::Env::default().default_filter_or("warn");
+    env_logger::Builder::from_env(env).init();
     // rsactor's warn!/error! events now arrive as log records.
 }
 ```
@@ -279,7 +280,7 @@ fn main() {
 
 The `tracing` **feature** is narrower than the crate of the same name. It adds
 `#[tracing::instrument]` spans around the lifecycle and message-dispatch paths,
-and the per-message timing those spans report:
+plus one `DEBUG` event per handled message with its processing time:
 
 - Actor lifecycle events (start, stop, termination scenarios)
 - Message sending and handling with timing information
@@ -311,7 +312,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Run any example with tracing enabled:
 ```bash
-RUST_LOG=debug cargo run --example basic --features tracing
+cargo run --example basic --features tracing
 ```
 
 ### Deadlock Detection
@@ -373,7 +374,7 @@ cargo test --all-features
 cargo run --example basic
 
 # With tracing
-RUST_LOG=debug cargo run --example basic --features tracing
+cargo run --example basic --features tracing
 ```
 
 ### Code Quality

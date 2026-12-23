@@ -16,7 +16,7 @@ An `ActorRef<A>` is a handle or a reference to an actor of type `A`. It is the p
 An `ActorRef` is typically obtained when an actor is spawned:
 
 ```rust
-use rsactor::{spawn, Actor, ActorRef, Message, impl_message_handler};
+use rsactor::{spawn, Actor, ActorRef, Message};
 use anyhow::Result;
 
 #[derive(Debug)]
@@ -24,6 +24,7 @@ struct MyActor;
 impl Actor for MyActor {
     type Args = ();
     type Error = anyhow::Error;
+    type IdleEvent = ();
     async fn on_start(_args: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(MyActor)
     }
@@ -35,7 +36,6 @@ impl Message<PingMsg> for MyActor {
     type Reply = ();
     async fn handle(&mut self, _msg: PingMsg, _actor_ref: &ActorRef<Self>) -> Self::Reply {}
 }
-impl_message_handler!(MyActor, [PingMsg]);
 
 #[tokio::main]
 async fn main() {
@@ -44,7 +44,7 @@ async fn main() {
     // You can now use actor_ref to send messages to MyActor
 
     actor_ref.tell(PingMsg).await.unwrap();
-    actor_ref.stop().await.unwrap();
+    actor_ref.stop().await;
     join_handle.await.unwrap();
 }
 ```

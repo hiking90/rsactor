@@ -180,7 +180,7 @@ impl MetricsCollector {
             .as_millis()
             .min(u64::MAX as u128) as u64;
         // Stored biased by one so `0` stays reserved for "never". Saturating is
-        // unreachable (see the field docs) but costs nothing on this cold path.
+        // unreachable (see the field docs).
         self.last_activity_millis
             .store(millis.saturating_add(1), Ordering::Relaxed);
     }
@@ -348,11 +348,10 @@ impl Default for MetricsCollector {
 
 // NOTE: recording is *not* RAII-based. The runtime calls `record_message` /
 // `record_priority_message` explicitly after the handler future returns
-// normally (see `process_envelope!` in actor.rs). A drop-guard would also fire
+// normally (see `process_envelope!` in actor.rs), and `record_idle_event`
+// after `on_idle` returns `Ok`. A drop-guard would also fire
 // when the actor task is cancelled mid-handler (`JoinHandle::abort`, runtime
-// shutdown) — a path that is neither a panic nor a success — and would record
-// a partially-processed message against the documented "successfully
-// processed" counters.
+// shutdown) and would count a message that was processed only in part.
 
 #[cfg(test)]
 mod tests {

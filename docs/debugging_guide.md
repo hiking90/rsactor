@@ -55,7 +55,7 @@ where
 |------------|-----------|--------|
 | `Timeout` | Yes | Transient; may succeed with longer timeout. For ask variants the original message may still be processed — retry only idempotent messages |
 | `ChannelFull` | Yes | Transient; the bounded buffer drains as the actor makes progress |
-| `Send` | No | Actor stopped; channel permanently closed |
+| `Send` | No | Actor stopped or stopping; channel permanently closed |
 | `Receive` | No | Reply channel dropped; cannot recover |
 | `Downcast` | No | Type mismatch; programming error |
 | `Runtime` | No | A `blocking_*` call could not spawn its thread or build its temporary runtime, or the worker thread panicked |
@@ -83,10 +83,10 @@ fn log_error_with_tips(err: &Error) {
 **Example output for a `Send` error:**
 
 ```text
-Error: Failed to send message to actor MyActor: Mailbox channel closed
+Error: Failed to send message to actor my_crate::MyActor(#1): Mailbox channel closed
 Debugging tips:
-  - Verify the actor is still running with `actor_ref.is_alive()`
-  - The actor's mailbox is closed - the actor has terminated
+  - The target channel is closed - the actor has stopped or has begun to stop
+  - To confirm that the actor has stopped, await `wait_stopped()` or its `JoinHandle`; `is_alive()` can still return true while `on_stop` runs
   - Consider using `ActorWeak` for long-lived references
 ```
 
@@ -102,7 +102,7 @@ Dead letters are messages that could not be delivered to their intended recipien
 |----------|-------------------|
 | Message sent to stopped actor | `ActorStopped` |
 | `tell_with_timeout` or `ask_with_timeout` exceeds duration | `Timeout` |
-| Handler fails before sending reply (in `ask`) | `ReplyDropped` |
+| Handler panics, or the actor stops, before an `ask` is answered | `ReplyDropped` |
 | `tell` accepted into the mailbox, but the actor terminated before processing it (e.g. still queued when `kill()` runs) | `DiscardedAtShutdown` |
 | `blocking_*` call cannot spawn its dedicated thread or build its runtime | `RuntimeUnavailable` |
 
@@ -113,9 +113,9 @@ Dead letters are automatically logged via `tracing` at the `WARN` level:
 ```text
 WARN rsactor::dead_letter: Dead letter: message could not be delivered
     actor.id=42
-    actor.type_name="MyActor"
-    message.type_name="PingMessage"
-    dead_letter.reason="actor stopped"
+    actor.type_name="my_crate::MyActor"
+    message.type_name="my_crate::PingMessage"
+    dead_letter.reason=actor stopped
     dead_letter.operation="tell"
 ```
 
@@ -170,7 +170,7 @@ Dead letter tracking is optimized for minimal overhead:
 
 | Scenario | Overhead |
 |----------|----------|
-| Successful message delivery (hot path) | **Zero** - no code executes |
+| Successful message delivery (hot path) | No recording code; each send checks once whether the queue is closed |
 | Dead letter, no tracing subscriber | ~5-50 ns |
 | Dead letter, subscriber active | ~1-10 μs |
 

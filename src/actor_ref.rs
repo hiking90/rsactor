@@ -3,11 +3,16 @@
 
 use crate::actor::IdleEventStream;
 use crate::error::{Channel, Error, Operation, Result};
+use crate::mailbox::Mailbox;
 use crate::Identity;
-use crate::{Actor, ControlSignal, MailboxMessage, MailboxSender, Message};
+use crate::{Actor, ControlSignal, MailboxMessage, Message};
 use futures::stream::{BoxStream, Stream, StreamExt};
 use std::fmt;
-use std::time::Duration;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -16,9 +21,10 @@ use tracing::{debug, info, warn};
 /// returns a `Handle` to it. Otherwise (no runtime, or current_thread runtime)
 /// returns `None`.
 ///
-/// The blocking_* APIs use this to take a near-zero-cost fast path: instead of
-/// spawning a new OS thread and a fresh single-thread runtime, they call
-/// `block_in_place` + `Handle::block_on` and reuse the caller's runtime.
+/// The blocking_* APIs use this to take a fast path: instead of
+/// spawning a new OS thread, they wait on the calling thread inside
+/// `block_in_place` (see [`block_on_current_runtime`] and
+/// [`block_on_with_deadline`]).
 /// `block_in_place` requires a multi-thread runtime, so current_thread is
 /// excluded here and falls back to the original "new thread + new runtime"
 /// path. The comparison deliberately allows *only* `MultiThread`: should tokio
@@ -30,12 +36,128 @@ fn current_multi_thread_handle() -> Option<Handle> {
     (handle.runtime_flavor() == RuntimeFlavor::MultiThread).then_some(handle)
 }
 
-/// Fast-path helper shared by every `blocking_*` API: runs `fut` to completion
-/// on the caller's own multi-thread runtime via `block_in_place` + `block_on`.
-/// No new thread or runtime is created.
+/// Fast-path helper for a `blocking_*` call without a deadline: runs `fut` to
+/// completion on the caller's own multi-thread runtime via `block_in_place` +
+/// `block_on`.
 #[inline]
 fn block_on_current_runtime<R>(handle: Handle, fut: impl std::future::Future<Output = R>) -> R {
     tokio::task::block_in_place(|| handle.block_on(fut))
+}
+
+/// What ends the wait of a send that has a timeout.
+#[derive(Clone, Copy)]
+enum Timer {
+    /// The time driver of the runtime that polls the send.
+    Runtime,
+    /// The thread that polls the send, in [`block_on_with_deadline`]. It polls
+    /// again at this instant; `None` is a deadline too far away for `Instant`.
+    CallingThread(Option<Instant>),
+}
+
+impl Timer {
+    /// [`tokio::time::timeout`]. A `fut` passed by value has been dropped when this
+    /// returns; the future of this call stores it twice.
+    async fn timeout<F: Future>(
+        self,
+        timeout: Duration,
+        fut: F,
+    ) -> std::result::Result<F::Output, ()> {
+        let mut fut = std::pin::pin!(fut);
+        match self {
+            Timer::Runtime => tokio::time::timeout(timeout, fut).await.map_err(drop),
+            Timer::CallingThread(deadline) => {
+                std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                    Poll::Ready(output) => Poll::Ready(Ok(output)),
+                    Poll::Pending if deadline.is_some_and(|at| Instant::now() >= at) => {
+                        Poll::Ready(Err(()))
+                    }
+                    Poll::Pending => Poll::Pending,
+                })
+                .await
+            }
+        }
+    }
+}
+
+/// Fast-path helper for a `blocking_*` call with a deadline: runs the send to
+/// completion on the calling thread, inside `block_in_place`. `send` has to bound
+/// every wait in it with the [`Timer`] it is given.
+///
+/// The deadline cannot be left to the caller's runtime. `block_in_place` passes
+/// the worker's other tasks on to a thread of the blocking pool, and with
+/// `max_blocking_threads` threads already blocked there is none to take them.
+/// Once that has happened to every worker, the runtime stands still together with
+/// its time driver, and no deadline kept there passes.
+///
+/// Nor is the send polled in a runtime made for the call: a message that is not
+/// delivered is dropped here, and a task its `Drop` spawns has to reach the
+/// caller's runtime.
+fn block_on_with_deadline<F: Future>(
+    timeout: Duration,
+    send: impl FnOnce(Timer) -> F,
+) -> F::Output {
+    /// The channel holds one wake-up, so one that comes during a poll is not lost.
+    struct WakeUp(std::sync::mpsc::SyncSender<()>);
+
+    impl Wake for WakeUp {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    tokio::task::block_in_place(|| {
+        let (wake_up, woken) = std::sync::mpsc::sync_channel(1);
+        let waker = Waker::from(Arc::new(WakeUp(wake_up)));
+        let mut cx = Context::from_waker(&waker);
+        let deadline = Instant::now().checked_add(timeout);
+        // Unconstrained, because this loop never returns to the scheduler: a coop
+        // budget taken over from the calling task would not be refilled.
+        let send = tokio::task::unconstrained(send(Timer::CallingThread(deadline)));
+        let mut fut = std::pin::pin!(send);
+        loop {
+            if let Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
+                return output;
+            }
+            // Poll again after a wake-up and at the deadline alike.
+            let _ = match deadline {
+                Some(at) => woken
+                    .recv_timeout(at.saturating_duration_since(Instant::now()))
+                    .ok(),
+                None => woken.recv().ok(),
+            };
+        }
+    })
+}
+
+/// Builds the runtime on which a single `blocking_*` call waits.
+fn build_temporary_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+}
+
+/// Records the message of a `blocking_*` call that had no thread or no runtime to
+/// wait on as a
+/// [`RuntimeUnavailable`](crate::dead_letter::DeadLetterReason::RuntimeUnavailable)
+/// dead letter, and returns the error for the caller.
+fn blocking_call_not_started(
+    identity: Identity,
+    operation: Operation,
+    message_type: &'static str,
+    details: &str,
+    source: std::io::Error,
+) -> Error {
+    crate::dead_letter::record_erased(
+        identity,
+        crate::dead_letter::DeadLetterReason::RuntimeUnavailable,
+        operation,
+        message_type,
+    );
+    Error::Runtime {
+        identity,
+        details: details.to_string(),
+        source: Some(Arc::new(source)),
+    }
 }
 
 /// Guard for every `blocking_*` slow path: panics — via Tokio's own internal
@@ -52,7 +174,7 @@ fn block_on_current_runtime<R>(handle: Handle, fut: impl std::future::Future<Out
 ///
 /// Threads that are allowed to block — no runtime at all, or a
 /// `spawn_blocking` pool thread of any runtime — pass through untouched.
-/// Tokio does not expose this assertion as a queryable API, so a `try_send`
+/// Tokio does not expose this assertion as a queryable API, so a `blocking_send`
 /// on a fresh non-full channel is used purely for its context check: it never
 /// actually blocks and its only effect is the panic in async contexts.
 fn assert_current_thread_can_block() {
@@ -78,16 +200,13 @@ fn assert_current_thread_can_block() {
 /// have been admitted.
 ///
 /// With `deadlock-detection` enabled, the calling actor's task-local identity
-/// is captured here and re-established inside the new runtime. This is
-/// defensive: the blockability guard below panics before any caller that is
-/// actually driving actor tasks (and could therefore see a task-local
-/// identity) reaches this point, so the capture is expected to be `None` on
-/// every surviving path — it is kept so a future change to the guard or the
-/// dispatch conditions cannot silently disable cycle detection. A deadlock
-/// panic raised on the dedicated thread is resumed on the caller's thread
-/// (preserving the documented panic-on-detection contract); any other
-/// worker-thread panic is reported as `Error::Runtime` with `panic_msg` and
-/// the panic payload in its details.
+/// is captured here and re-established inside the new runtime. Most calls made
+/// by a handler or lifecycle hook panic in the blockability guard below, but not
+/// one made in `block_in_place` with a `current_thread` runtime entered
+/// (`Runtime::enter`). A deadlock panic raised on the dedicated thread is
+/// resumed on the caller's thread (preserving the documented panic-on-detection
+/// contract); any other worker-thread panic is reported as `Error::Runtime` with
+/// `panic_msg` and the panic payload in its details.
 fn run_blocking_with_runtime<F, R>(
     identity: Identity,
     operation: Operation,
@@ -110,11 +229,7 @@ where
                 .name("rsactor-blocking".to_string())
                 .spawn(body)
         },
-        || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-        },
+        build_temporary_runtime,
     )
 }
 
@@ -145,24 +260,15 @@ where
     // task-locals do not propagate to new threads or runtimes.
     #[cfg(feature = "deadlock-detection")]
     let caller = crate::CURRENT_ACTOR.try_with(|id| *id).ok();
-
-    let record_unstarted = move || {
-        crate::dead_letter::record_erased(
-            identity,
-            crate::dead_letter::DeadLetterReason::RuntimeUnavailable,
-            operation,
-            message_type,
-        );
-    };
+    // Nor does the current span. The thread enters it before it builds the
+    // runtime, so that a failure to do so is recorded in it as well.
+    let span = tracing::Span::current();
 
     let join = spawn(Box::new(move || -> Result<R> {
+        let _entered = span.enter();
         let runtime = build().map_err(|e| {
-            record_unstarted();
-            Error::Runtime {
-                identity,
-                details: "Failed to build blocking runtime".to_string(),
-                source: Some(std::sync::Arc::new(e)),
-            }
+            let details = "Failed to build blocking runtime";
+            blocking_call_not_started(identity, operation, message_type, details, e)
         })?;
         #[cfg(feature = "deadlock-detection")]
         {
@@ -177,12 +283,8 @@ where
         }
     }))
     .map_err(|e| {
-        record_unstarted();
-        Error::Runtime {
-            identity,
-            details: "Failed to spawn blocking thread".to_string(),
-            source: Some(std::sync::Arc::new(e)),
-        }
+        let details = "Failed to spawn blocking thread";
+        blocking_call_not_started(identity, operation, message_type, details, e)
     })?;
 
     join.join().unwrap_or_else(|payload| {
@@ -212,8 +314,6 @@ where
 
 #[cfg(feature = "metrics")]
 use crate::metrics::MetricsCollector;
-#[cfg(feature = "metrics")]
-use std::sync::Arc;
 
 /// A type-safe reference to an actor of type `T`.
 ///
@@ -225,7 +325,8 @@ use std::sync::Arc;
 ///
 /// - **Compile-Time Message Validation**: Only messages implementing [`Message<M>`] for actor `T` are accepted
 /// - **Automatic Reply Type Inference**: Return types are inferred from trait implementations
-/// - **Zero Runtime Overhead**: Type safety is enforced at compile time with no performance cost
+/// - **Runtime Work**: Each message, its handler's future and an `ask` reply are boxed; the handler is
+///   called through dynamic dispatch, and a `TypeId` comparison recovers the actor type and the reply type
 /// - **IDE Support**: Full autocomplete and type checking support
 /// - **Prevention of Runtime Type Errors**: Eliminates downcasting failures and type mismatches
 ///
@@ -246,10 +347,7 @@ use std::sync::Arc;
 ///   multi-thread Tokio runtime. A thread driving a `current_thread` runtime
 ///   may not block, so calls there panic (except `blocking_tell` /
 ///   `blocking_tell_priority` while the mailbox / priority slot has room) —
-///   see each method's `# Panics` section. The exact mechanism (`block_in_place` +
-///   `block_on`, `blocking_send` / `blocking_recv`, or a temporary runtime on a
-///   dedicated thread) depends on the calling context — see each method's
-///   "Execution paths" section for details.
+///   see each method's `# Panics` section.
 ///
 /// - **Control Methods**:
 ///   - [`stop`](ActorRef::stop): Gracefully stop the actor.
@@ -271,39 +369,73 @@ use std::sync::Arc;
 /// - When you want compile-time message validation
 /// - When working with strongly-typed actor systems
 pub struct ActorRef<T: Actor> {
+    /// The channel senders, shared by every clone of this reference.
+    pub(crate) inner: Arc<ActorRefInner>,
+    /// Ties the reference to its actor type for compile-time message checks.
+    /// A `fn` pointer keeps `ActorRef<T>` `Send + Sync` whatever `T` is, as it
+    /// was when the senders were fields of this struct. `T` in both argument
+    /// and return position makes the reference invariant in `T`: a subtype
+    /// coercion would change the `TypeId` that `PayloadHandler::handle_message`
+    /// and `unerase_idle_stream` downcast to, and make them panic.
+    _actor: PhantomData<fn(T) -> T>,
+}
+
+/// The state behind an [`ActorRef`]: the actor's identity and the sender half
+/// of each of its channels.
+///
+/// It has no type parameter for the actor. `ActorRef<T>` is one `Arc` of this
+/// struct plus a `PhantomData` marker, so the channel code, the drop code and
+/// the shared body of `tell` and `ask` are the same for all actor types.
+/// Mailbox envelopes hold the same `Arc` (see [`MailboxMessage`]).
+///
+/// All strong references to one actor share one `ActorRefInner`, so its
+/// senders are created together and dropped together: the actor's channels
+/// lose their last strong sender when the last `Arc` is dropped.
+pub(crate) struct ActorRefInner {
     /// The unique identifier for this actor instance
-    id: Identity,
-    /// Channel for sending messages to the actor's mailbox
-    sender: MailboxSender<T>,
-    /// Optional channel for sending priority messages to the actor.
-    /// `None` when the actor was spawned without `SpawnOptions::with_priority()`.
-    pub(crate) priority_sender: Option<MailboxSender<T>>,
+    pub(crate) id: Identity,
+    /// The regular, priority and idle-subscribe queues into the actor
+    pub(crate) mailbox: Mailbox,
     /// Channel for sending control signals (e.g., terminate) to the actor
-    pub(crate) terminate_sender: mpsc::Sender<ControlSignal>,
-    /// Optional channel for registering new idle-event streams with the actor's runtime.
-    /// Each subscribed stream is merged into the runtime's `SelectAll` and its
-    /// events drive [`Actor::on_idle`](crate::Actor::on_idle).
-    /// `None` when the actor was spawned without `SpawnOptions::with_idle()`.
-    pub(crate) idle_subscribe_sender: Option<mpsc::Sender<IdleEventStream<T>>>,
+    terminate_sender: mpsc::Sender<ControlSignal>,
     /// Per-actor metrics collector (when metrics feature is enabled)
     #[cfg(feature = "metrics")]
     pub(crate) metrics: Arc<MetricsCollector>,
 }
 
-// Manual `Debug` rather than `#[derive(Debug)]`: every field is unconditionally
-// `Debug` (tokio's `Sender`/`WeakSender` are `Debug` for all `T`), so the derive's
-// implicit `T: Debug` bound would needlessly deny `Debug` to `ActorRef<T>` for
-// actor types that are not themselves `Debug`.
+impl ActorRefInner {
+    /// The check behind [`ActorRef::is_alive`], [`ActorWeak::upgrade`] and
+    /// [`ActorWeak::is_alive`]: both the regular mailbox and the terminate
+    /// channel are open. The priority and idle-subscribe channels are not
+    /// consulted.
+    #[inline]
+    fn is_alive(&self) -> bool {
+        !self.mailbox.regular().is_closed() && !self.terminate_sender.is_closed()
+    }
+
+    /// Whether a `kill()` holds the only slot of the terminate channel. The slot
+    /// is taken before the signal is queued, so the queue can still be empty.
+    /// Another `kill()` that finds the slot taken returns in the meantime.
+    pub(crate) fn kill_in_progress(&self) -> bool {
+        self.terminate_sender.capacity() == 0
+    }
+}
+
+// Manual `Debug` rather than `#[derive(Debug)]`: no field holds a `T` (the
+// actor type appears only in a `PhantomData`), so the derive's implicit
+// `T: Debug` bound would needlessly deny `Debug` to `ActorRef<T>` for actor
+// types that are not themselves `Debug`.
 impl<T: Actor> fmt::Debug for ActorRef<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = &*self.inner;
         let mut s = f.debug_struct("ActorRef");
-        s.field("id", &self.id)
-            .field("sender", &self.sender)
-            .field("priority_sender", &self.priority_sender)
-            .field("terminate_sender", &self.terminate_sender)
-            .field("idle_subscribe_sender", &self.idle_subscribe_sender);
+        s.field("id", &inner.id)
+            .field("sender", &inner.mailbox.regular())
+            .field("priority_sender", &inner.mailbox.priority())
+            .field("terminate_sender", &inner.terminate_sender)
+            .field("idle_subscribe_sender", &inner.mailbox.idle_subscribe());
         #[cfg(feature = "metrics")]
-        s.field("metrics", &self.metrics);
+        s.field("metrics", &inner.metrics);
         s.finish()
     }
 }
@@ -312,26 +444,39 @@ impl<T: Actor> ActorRef<T> {
     /// Creates a new type-safe ActorRef.
     pub(crate) fn new(
         id: Identity,
-        sender: MailboxSender<T>,
-        priority_sender: Option<MailboxSender<T>>,
+        mailbox: Mailbox,
         terminate_sender: mpsc::Sender<ControlSignal>,
-        idle_subscribe_sender: Option<mpsc::Sender<IdleEventStream<T>>>,
         #[cfg(feature = "metrics")] metrics: Arc<MetricsCollector>,
     ) -> Self {
-        ActorRef {
+        Self::from_inner(Arc::new(ActorRefInner {
             id,
-            sender,
-            priority_sender,
+            mailbox,
             terminate_sender,
-            idle_subscribe_sender,
             #[cfg(feature = "metrics")]
             metrics,
+        }))
+    }
+
+    /// Wraps the shared sender set in a reference typed for actor `T`.
+    ///
+    /// The caller must pass the `ActorRefInner` of an actor whose type is
+    /// `T`. Nothing checks this here; a mismatch surfaces as a panic when a
+    /// message sent through the returned reference reaches the actor (see
+    /// `PayloadHandler::handle_message`). [`ActorRef::new`] passes the sender
+    /// set just created for an actor of type `T`; every other call site
+    /// obtains `inner` from an `ActorRef<T>` or `ActorWeak<T>` of the same
+    /// `T`, or from an envelope delivered to an actor of type `T`.
+    #[inline]
+    pub(crate) fn from_inner(inner: Arc<ActorRefInner>) -> Self {
+        ActorRef {
+            inner,
+            _actor: PhantomData,
         }
     }
 
     /// Returns the unique ID of the actor.
     pub fn identity(&self) -> Identity {
-        self.id
+        self.inner.id
     }
 
     /// Returns `true` if this actor was spawned with the priority channel enabled
@@ -342,7 +487,7 @@ impl<T: Actor> ActorRef<T> {
     /// [`Error::PriorityChannelNotEnabled`](crate::Error::PriorityChannelNotEnabled).
     #[inline]
     pub fn has_priority_channel(&self) -> bool {
-        self.priority_sender.is_some()
+        self.inner.mailbox.priority().is_some()
     }
 
     /// Returns `true` if this actor was spawned with the idle-event channel enabled
@@ -354,20 +499,7 @@ impl<T: Actor> ActorRef<T> {
     /// [`Error::IdleChannelNotEnabled`](crate::Error::IdleChannelNotEnabled).
     #[inline]
     pub fn has_idle_channel(&self) -> bool {
-        self.idle_subscribe_sender.is_some()
-    }
-
-    /// Test-only: drops this `ActorRef`'s strong priority sender without affecting
-    /// the regular mailbox or the terminate channel.
-    ///
-    /// Used to write deterministic tests for the
-    /// [`ActorWeak::upgrade`](crate::ActorWeak::upgrade) policy where every strong
-    /// priority sender is dropped while the actor is still alive on its other
-    /// channels. Production code has no reason to drop one channel without the
-    /// others — clone or drop the entire `ActorRef` instead.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn drop_priority_sender_for_test(&mut self) {
-        self.priority_sender = None;
+        self.inner.mailbox.idle_subscribe().is_some()
     }
 
     /// Checks if the actor is still alive by verifying if its channels are open.
@@ -385,8 +517,7 @@ impl<T: Actor> ActorRef<T> {
     /// shutdown. To confirm processing, use `ask` and check the reply.
     #[inline]
     pub fn is_alive(&self) -> bool {
-        // Both channels must be open for the actor to be considered alive
-        !self.sender.is_closed() && !self.terminate_sender.is_closed()
+        self.inner.is_alive()
     }
 
     /// Creates a weak, type-safe reference to this actor.
@@ -405,13 +536,11 @@ impl<T: Actor> ActorRef<T> {
     /// syntax.
     pub fn downgrade(&self) -> ActorWeak<T> {
         ActorWeak {
-            id: self.id,
-            sender: self.sender.downgrade(),
-            priority_sender: self.priority_sender.as_ref().map(|s| s.downgrade()),
-            terminate_sender: self.terminate_sender.downgrade(),
-            idle_subscribe_sender: self.idle_subscribe_sender.as_ref().map(|s| s.downgrade()),
+            id: self.inner.id,
+            inner: Arc::downgrade(&self.inner),
             #[cfg(feature = "metrics")]
-            metrics: self.metrics.clone(),
+            metrics: self.inner.metrics.clone(),
+            _actor: PhantomData,
         }
     }
 
@@ -431,15 +560,25 @@ impl<T: Actor> ActorRef<T> {
     /// dead letters for the remaining mailbox messages, and draining the
     /// priority channel, can still be in progress on another worker thread
     /// when this returns. To observe that the drain has finished (e.g. before
-    /// reading a dead-letter count), await the `JoinHandle` instead.
+    /// reading a dead-letter count), await the `JoinHandle` instead. A send
+    /// that is still in progress then can add one more record; the count is
+    /// final once those calls have returned as well.
     ///
     /// Returns immediately if the actor has already stopped. Holding this
     /// `ActorRef` (including the `&self` borrowed by this call) keeps the actor
     /// alive against ref-drop termination, so pair this with
     /// [`stop`](Self::stop) / [`kill`](Self::kill) rather than waiting for
     /// ref-drop termination from a live ref.
+    ///
+    /// # Deadlock warning (self-wait)
+    ///
+    /// Awaiting this on the actor's **own** `ActorRef` from inside one of its
+    /// handlers or lifecycle hooks never completes, whatever the state of the
+    /// mailbox: the loop that closes the mailbox is waiting for that handler.
+    /// [`kill`](Self::kill) cannot interrupt it, and the `deadlock-detection`
+    /// feature does not detect it.
     pub async fn wait_stopped(&self) {
-        self.sender.closed().await
+        self.inner.mailbox.regular().closed().await
     }
 
     /// Registers a [`Stream`] of idle events to be merged into the actor's
@@ -503,7 +642,7 @@ impl<T: Actor> ActorRef<T> {
     ///   larger [`with_idle_capacity`](crate::SpawnOptions::with_idle_capacity),
     ///   merge sources into one stream before subscribing, or batch
     ///   subscriptions across separate handler invocations.
-    /// - [`Error::Send`] when the actor is no longer alive (channel closed) — terminal.
+    /// - [`Error::Send`] when the actor has stopped or is stopping (channel closed) — terminal.
     ///   The subscribe channel is closed as soon as the actor *begins* stopping
     ///   (graceful stop, kill, or an `on_idle` failure), so most termination-racing
     ///   calls fail here rather than succeed.
@@ -513,8 +652,9 @@ impl<T: Actor> ActorRef<T> {
     /// `Ok(())` means the stream was enqueued for installation. A call that
     /// races the very start of the actor's shutdown can still return `Ok` for
     /// a stream that is never polled — it is discarded (and its drop runs)
-    /// when the actor finishes stopping; the shutdown drain logs the count at
-    /// debug level.
+    /// when the actor finishes stopping, or by this call if the actor already
+    /// has. The shutdown drain logs the count of those it discards at debug
+    /// level.
     ///
     /// # Example
     ///
@@ -532,7 +672,7 @@ impl<T: Actor> ActorRef<T> {
     {
         let boxed: IdleEventStream<T> = stream.boxed();
 
-        let Some(idle_subscribe_sender) = self.idle_subscribe_sender.as_ref() else {
+        let Some(idle_subscribe) = self.inner.mailbox.idle_subscribe() else {
             warn!("subscribe_idle called on actor without an idle channel");
             return Err(IdleSubscribeError::new(
                 Error::IdleChannelNotEnabled {
@@ -545,21 +685,28 @@ impl<T: Actor> ActorRef<T> {
         // `try_send` hands the stream back on failure; thread it through to
         // the caller instead of dropping it — idle streams often wrap
         // exclusive resources that cannot be reconstructed for a retry.
-        idle_subscribe_sender.try_send(boxed).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(stream) => IdleSubscribeError::new(
-                Error::ChannelFull {
-                    identity: self.identity(),
-                    channel: Channel::IdleSubscribe,
-                },
-                stream,
-            ),
-            mpsc::error::TrySendError::Closed(stream) => IdleSubscribeError::new(
-                Error::Send {
-                    identity: self.identity(),
-                    details: "Idle subscribe channel closed (actor is no longer alive)",
-                },
-                stream,
-            ),
+        //
+        // The channel's item type does not name `T::IdleEvent` (see
+        // `ErasedIdleStream`), so the stream is boxed as `dyn Any` here and
+        // unboxed by the runtime loop, or right below when the send fails.
+        idle_subscribe.try_send(Box::new(boxed)).map_err(|e| {
+            let (error, stream) = match e {
+                mpsc::error::TrySendError::Full(stream) => (
+                    Error::ChannelFull {
+                        identity: self.identity(),
+                        channel: Channel::IdleSubscribe,
+                    },
+                    stream,
+                ),
+                mpsc::error::TrySendError::Closed(stream) => (
+                    Error::Send {
+                        identity: self.identity(),
+                        details: "Idle subscribe channel closed (actor has stopped or is stopping)",
+                    },
+                    stream,
+                ),
+            };
+            IdleSubscribeError::new(error, crate::actor::unerase_idle_stream::<T>(stream))
         })
     }
 
@@ -581,7 +728,8 @@ impl<T: Actor> ActorRef<T> {
     /// runtime loop, which is parked awaiting that very handler, so admission
     /// can never succeed and [`kill`](Self::kill) cannot interrupt the wait.
     /// With the `deadlock-detection` feature enabled this panics immediately
-    /// instead of hanging. Prefer [`tell_with_timeout`](Self::tell_with_timeout)
+    /// instead of hanging, even if the caller bounds the wait with an outer
+    /// `timeout` or `select!`. Prefer [`tell_with_timeout`](Self::tell_with_timeout)
     /// (bounded, recoverable) or send from a spawned task.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = "debug",
@@ -597,11 +745,24 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T: Message<M>,
     {
-        self.tell_inner(msg, true).await
+        let payload = crate::erase_payload::<T, M>(msg);
+        self.inner
+            .tell(payload, std::any::type_name::<M>(), true)
+            .await
     }
+}
 
-    /// Shared implementation of [`tell`](Self::tell) and
-    /// [`tell_with_timeout`](Self::tell_with_timeout).
+/// Send paths that do not depend on the actor type or the message type.
+///
+/// [`ActorRef::tell`] and [`ActorRef::ask`] box the message into a
+/// `dyn PayloadHandler` and forward here. Because the bodies are not generic,
+/// they are not compiled again for every (actor, message) pair. They are `async`,
+/// so rustc still emits a copy in each codegen unit that awaits them.
+impl ActorRefInner {
+    /// Admits an already-boxed `tell` payload into the mailbox.
+    ///
+    /// `message_type` is the type name of the boxed message, for dead-letter
+    /// records.
     ///
     /// `detect_self_deadlock` arms the deadlock-detection check for unbounded
     /// admission waits: a no-timeout tell issued from inside this actor's own
@@ -610,18 +771,19 @@ impl<T: Actor> ActorRef<T> {
     /// `deadlock-detection` feature it panics instead of hanging forever.
     /// `tell_with_timeout` passes `false` — its admission wait is bounded by
     /// the caller's timeout and therefore recoverable, not a deadlock.
-    async fn tell_inner<M>(&self, msg: M, detect_self_deadlock: bool) -> Result<()>
-    where
-        M: Send + 'static,
-        T: Message<M>,
-    {
+    async fn tell(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        detect_self_deadlock: bool,
+    ) -> Result<()> {
         #[cfg(not(feature = "deadlock-detection"))]
         let _ = detect_self_deadlock;
 
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
-            reply_channel: None,     // reply_channel is None for tell
-            actor_ref: self.clone(), // Include the actor ref for context
+            payload,
+            reply_channel: None,         // reply_channel is None for tell
+            actor_ref: Arc::clone(self), // Include the actor ref for context
             ask_edge: Default::default(),
         };
 
@@ -632,7 +794,7 @@ impl<T: Actor> ActorRef<T> {
         // through to `send().await`, which fails fast on the standard error
         // path below.
         #[cfg(feature = "deadlock-detection")]
-        let envelope = match self.sender.try_send(envelope) {
+        let envelope = match self.mailbox.regular().try_send(envelope) {
             Ok(()) => {
                 debug!("Tell message sent successfully");
                 return Ok(());
@@ -646,14 +808,17 @@ impl<T: Actor> ActorRef<T> {
             Err(mpsc::error::TrySendError::Closed(env)) => env,
         };
 
-        let result = if self.sender.send(envelope).await.is_err() {
-            crate::dead_letter::record::<M>(
-                self.identity(),
+        // The binding keeps the message until the loss is recorded: its `Drop`
+        // can panic. `.await.is_err()` would drop it first.
+        let result = if let Err(_unsent) = self.mailbox.regular().send(envelope).await {
+            crate::dead_letter::record_erased(
+                self.id,
                 crate::dead_letter::DeadLetterReason::ActorStopped,
                 Operation::Tell,
+                message_type,
             );
             Err(Error::Send {
-                identity: self.identity(),
+                identity: self.id,
                 details: "Mailbox channel closed",
             })
         } else {
@@ -668,12 +833,13 @@ impl<T: Actor> ActorRef<T> {
         result
     }
 
-    /// Deadlock-detection helper: panics when an *unbounded* admission wait on
-    /// this actor's own full mailbox is attempted from inside one of its own
-    /// handlers or lifecycle hooks. The mailbox's only consumer is the actor's
-    /// runtime loop, which is parked awaiting the very code making this call —
-    /// the wait can never be satisfied and `kill()` cannot interrupt it, so
-    /// this is a guaranteed deadlock, not a heuristic.
+    /// Deadlock-detection helper: panics when an admission wait without a
+    /// timeout of its own is attempted on this actor's own full mailbox from
+    /// inside one of its own handlers or lifecycle hooks. The mailbox's only
+    /// consumer is the actor's runtime loop, which is parked awaiting the very
+    /// code making this call — the wait can never be satisfied and `kill()`
+    /// cannot interrupt it. A bound the caller puts around the call (an outer
+    /// `timeout` or `select!`) is not visible here, so that call panics too.
     #[cfg(feature = "deadlock-detection")]
     fn panic_if_self_send_on_full(&self, operation: &str) {
         let is_self = crate::CURRENT_ACTOR
@@ -693,6 +859,100 @@ impl<T: Actor> ActorRef<T> {
         }
     }
 
+    /// Sends an already-boxed `ask` payload and waits for the reply, which is
+    /// returned still boxed; the caller downcasts it to the reply type.
+    ///
+    /// `message_type` is the type name of the boxed message, for dead-letter
+    /// records. `operation` is described on `ActorRef::ask_inner`.
+    async fn ask(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        operation: Operation,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
+        // Deadlock detection: register this `ask` as a wait-for edge and hold
+        // the guard until the reply is received (or this future is dropped).
+        // Panics if it would close an ask cycle. The envelope carries a token
+        // so the callee removes the edge the moment it sends the reply —
+        // waiting for this future to resume would leave a stale-edge window
+        // that produces false-positive cycle panics.
+        #[cfg(feature = "deadlock-detection")]
+        let _guard = crate::register_ask_edge(self.id, operation.as_str());
+        #[cfg(feature = "deadlock-detection")]
+        let ask_edge = _guard.as_ref().map(|g| g.token());
+        #[cfg(not(feature = "deadlock-detection"))]
+        let ask_edge = ();
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let envelope = MailboxMessage::Envelope {
+            payload,
+            reply_channel: Some(reply_tx),
+            actor_ref: Arc::clone(self), // Include the actor ref for context
+            ask_edge,
+        };
+
+        debug!("Sending ask message and waiting for reply");
+
+        // Dropped after the record, see `tell`.
+        if let Err(_unsent) = self.mailbox.regular().send(envelope).await {
+            crate::dead_letter::record_erased(
+                self.id,
+                crate::dead_letter::DeadLetterReason::ActorStopped,
+                operation,
+                message_type,
+            );
+
+            warn!("Failed to send ask message: mailbox channel closed");
+
+            return Err(Error::Send {
+                identity: self.id,
+                details: "Mailbox channel closed",
+            });
+        }
+
+        match reply_rx.await {
+            Ok(reply_any) => {
+                // Logged on receipt, before the caller downcasts the reply.
+                // The downcast cannot fail for a reply produced by the handler
+                // the typed `ask` selected, so this still means success.
+                debug!("Ask reply received successfully");
+                Ok(reply_any)
+            }
+            Err(_recv_err) => {
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::ReplyDropped,
+                    operation,
+                    message_type,
+                );
+
+                warn!("Ask reply channel closed unexpectedly");
+                Err(Error::Receive {
+                    identity: self.id,
+                    details: "Reply channel closed unexpectedly",
+                })
+            }
+        }
+    }
+
+    /// Builds the error for an `ask` reply whose boxed value is not of the
+    /// expected reply type, and logs it. Out of line and non-generic so the
+    /// log callsite is not repeated in every `ask` instantiation.
+    #[cold]
+    #[inline(never)]
+    fn reply_downcast_failed(&self, expected_type: &'static str) -> Error {
+        warn!(
+            expected_type = %expected_type,
+            "Ask reply type downcast failed"
+        );
+        Error::Downcast {
+            identity: self.id,
+            expected_type,
+        }
+    }
+}
+
+impl<T: Actor> ActorRef<T> {
     /// Sends a message to the actor without awaiting a reply (fire-and-forget) with a timeout.
     ///
     /// Similar to [`ActorRef::tell`], but allows specifying a timeout for the send operation.
@@ -702,11 +962,10 @@ impl<T: Actor> ActorRef<T> {
     ///
     /// # Panics
     ///
-    /// When the current runtime was built **without a time driver** (no
-    /// `enable_time()` / `enable_all()`): this method arms a
-    /// [`tokio::time::timeout`], which panics when no timer is available.
-    /// Spawning and driving actors does not itself require the time driver,
-    /// so a runtime can reach this call without one.
+    /// When polled outside a Tokio runtime ([`tell`](Self::tell) works there),
+    /// or in a runtime built **without a time driver** (no `enable_time()` /
+    /// `enable_all()`): this method arms a [`tokio::time::timeout`], which
+    /// panics when no timer is available.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = "debug",
         name = "actor_tell_with_timeout",
@@ -730,20 +989,20 @@ impl<T: Actor> ActorRef<T> {
         // `detect_self_deadlock = false`: a full-mailbox self-send through this
         // method is bounded by `timeout` and resolves as a recoverable
         // `Error::Timeout`, so it is not a deadlock.
-        let result = tokio::time::timeout(timeout, self.tell_inner(msg, false))
-            .await
-            .map_err(|_| {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::Timeout,
-                    Operation::Tell,
-                );
-                Error::Timeout {
-                    identity: self.identity(),
-                    timeout,
-                    operation: Operation::Tell,
-                }
-            })?;
+        let payload = crate::erase_payload::<T, M>(msg);
+        let send = self.inner.tell(payload, std::any::type_name::<M>(), false);
+        let result = tokio::time::timeout(timeout, send).await.map_err(|_| {
+            crate::dead_letter::record::<M>(
+                self.identity(),
+                crate::dead_letter::DeadLetterReason::Timeout,
+                Operation::Tell,
+            );
+            Error::Timeout {
+                identity: self.identity(),
+                timeout,
+                operation: Operation::Tell,
+            }
+        })?;
 
         match &result {
             Ok(_) => debug!("Tell with timeout completed successfully"),
@@ -777,7 +1036,15 @@ impl<T: Actor> ActorRef<T> {
     ///
     /// With the `deadlock-detection` feature enabled, a self-ask (and any
     /// `ask` cycle that routes back into the calling actor) panics immediately
-    /// instead of hanging. Without the feature this method never panics.
+    /// instead of hanging, provided every `ask` in the cycle is made by a
+    /// handler or lifecycle hook itself: one made inside a task it spawned
+    /// (`tokio::spawn`, `spawn_blocking`) is not tracked. The detector cannot see
+    /// an outer `select!` or `timeout`, so an `ask` in a cycle panics even if one
+    /// of them would have ended the wait. Without the feature this method does
+    /// not panic by itself.
+    ///
+    /// With or without it, a panic in the `Drop` of a message that this call
+    /// itself discards propagates to the caller.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = "debug",
         name = "actor_ask",
@@ -807,77 +1074,19 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        // Deadlock detection: register this `ask` as a wait-for edge and hold
-        // the guard until the reply is received (or this future is dropped).
-        // Panics if it would close an ask cycle. The envelope carries a token
-        // so the callee removes the edge the moment it sends the reply —
-        // waiting for this future to resume would leave a stale-edge window
-        // that produces false-positive cycle panics.
-        #[cfg(feature = "deadlock-detection")]
-        let _guard = crate::register_ask_edge(self.identity(), operation.as_str());
-        #[cfg(feature = "deadlock-detection")]
-        let ask_edge = _guard.as_ref().map(|g| g.token());
-        #[cfg(not(feature = "deadlock-detection"))]
-        let ask_edge = ();
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
-            reply_channel: Some(reply_tx),
-            actor_ref: self.clone(), // Include the actor ref for context
-            ask_edge,
-        };
-
-        debug!("Sending ask message and waiting for reply");
-
-        if self.sender.send(envelope).await.is_err() {
-            crate::dead_letter::record::<M>(
-                self.identity(),
-                crate::dead_letter::DeadLetterReason::ActorStopped,
+        let reply_any = self
+            .inner
+            .ask(
+                crate::erase_payload::<T, M>(msg),
+                std::any::type_name::<M>(),
                 operation,
-            );
-
-            warn!("Failed to send ask message: mailbox channel closed");
-
-            return Err(Error::Send {
-                identity: self.identity(),
-                details: "Mailbox channel closed",
-            });
-        }
-
-        match reply_rx.await {
-            Ok(reply_any) => {
-                // Successfully received reply from actor
-                match reply_any.downcast::<T::Reply>() {
-                    Ok(reply) => {
-                        debug!("Ask reply received successfully");
-                        Ok(*reply)
-                    }
-                    Err(_) => {
-                        warn!(
-                            expected_type = %std::any::type_name::<T::Reply>(),
-                            "Ask reply type downcast failed"
-                        );
-                        Err(Error::Downcast {
-                            identity: self.identity(),
-                            expected_type: std::any::type_name::<T::Reply>(),
-                        })
-                    }
-                }
-            }
-            Err(_recv_err) => {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::ReplyDropped,
-                    operation,
-                );
-
-                warn!("Ask reply channel closed unexpectedly");
-                Err(Error::Receive {
-                    identity: self.identity(),
-                    details: "Reply channel closed unexpectedly",
-                })
-            }
+            )
+            .await?;
+        match reply_any.downcast::<T::Reply>() {
+            Ok(reply) => Ok(*reply),
+            Err(_) => Err(self
+                .inner
+                .reply_downcast_failed(std::any::type_name::<T::Reply>())),
         }
     }
 
@@ -915,13 +1124,12 @@ impl<T: Actor> ActorRef<T> {
     /// # Panics
     ///
     /// - With the `deadlock-detection` feature enabled, a self-ask (and any
-    ///   `ask` cycle that routes back into the calling actor) panics
-    ///   immediately instead of stalling.
-    /// - Independently of that feature, when the current runtime was built
-    ///   **without a time driver** (no `enable_time()` / `enable_all()`):
-    ///   this method arms a [`tokio::time::timeout`], which panics when no
-    ///   timer is available. Spawning and driving actors does not itself
-    ///   require the time driver, so a runtime can reach this call without one.
+    ///   `ask` cycle that routes back into the calling actor and is tracked,
+    ///   see [`ask`](Self::ask)) panics immediately instead of stalling.
+    /// - Independently of that feature, when polled outside a Tokio runtime
+    ///   ([`ask`](Self::ask) works there), or in a runtime built **without a
+    ///   time driver** (no `enable_time()` / `enable_all()`): this method arms
+    ///   a [`tokio::time::timeout`], which panics when no timer is available.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = "debug",
         name = "actor_ask_with_timeout",
@@ -939,17 +1147,19 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        self.ask_timeout_inner(msg, timeout, Operation::Ask).await
+        self.ask_timeout_inner(msg, timeout, Operation::Ask, Timer::Runtime)
+            .await
     }
 
     /// Shared implementation of [`ask_with_timeout`](Self::ask_with_timeout)
-    /// and the `blocking_ask` fast path. See [`ask_inner`](Self::ask_inner)
+    /// and `blocking_ask` with a timeout. See [`ask_inner`](Self::ask_inner)
     /// for the role of `operation`.
     async fn ask_timeout_inner<M>(
         &self,
         msg: M,
         timeout: Duration,
         operation: Operation,
+        timer: Timer,
     ) -> Result<T::Reply>
     where
         T: Message<M>,
@@ -961,20 +1171,23 @@ impl<T: Actor> ActorRef<T> {
             "Sending ask message with timeout"
         );
 
-        let result = tokio::time::timeout(timeout, self.ask_inner(msg, operation))
-            .await
-            .map_err(|_| {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::Timeout,
-                    operation,
-                );
-                Error::Timeout {
-                    identity: self.identity(),
-                    timeout,
-                    operation,
-                }
-            })?;
+        // Pinned here to store it once. The block drops it before the record.
+        let outcome = {
+            let send_and_wait = std::pin::pin!(self.ask_inner(msg, operation));
+            timer.timeout(timeout, send_and_wait).await
+        };
+        let result = outcome.map_err(|_| {
+            crate::dead_letter::record::<M>(
+                self.identity(),
+                crate::dead_letter::DeadLetterReason::Timeout,
+                operation,
+            );
+            Error::Timeout {
+                identity: self.identity(),
+                timeout,
+                operation,
+            }
+        })?;
 
         match &result {
             Ok(_) => debug!("Ask with timeout completed successfully"),
@@ -1001,16 +1214,18 @@ impl<T: Actor> ActorRef<T> {
     /// - [`Error::PriorityChannelNotEnabled`] if the actor was spawned without
     ///   [`SpawnOptions::with_priority`](crate::SpawnOptions::with_priority).
     ///   This is a configuration error and is **not** recorded as a dead letter.
-    /// - [`Error::Send`] if the actor has already stopped (recorded as a dead letter).
+    /// - [`Error::Send`] if the priority channel is closed (recorded as a dead letter):
+    ///   the actor has stopped, or is stopping gracefully, which closes this channel
+    ///   before `on_stop` runs.
     /// - [`Error::Timeout`] if admission did not complete within `timeout` (recorded as
     ///   a dead letter).
     ///
     /// # Panics
     ///
-    /// When the current runtime was built **without a time driver** (no
-    /// `enable_time()` / `enable_all()`) and the priority channel is enabled:
-    /// this method arms a [`tokio::time::timeout`], which panics when no
-    /// timer is available.
+    /// When the priority channel is enabled and this is polled outside a Tokio
+    /// runtime, or in a runtime built **without a time driver** (no
+    /// `enable_time()` / `enable_all()`): this method arms a
+    /// [`tokio::time::timeout`], which panics when no timer is available.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = "debug",
         name = "actor_tell_priority",
@@ -1026,7 +1241,7 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T: Message<M>,
     {
-        let Some(priority_sender) = self.priority_sender.as_ref() else {
+        let Some(priority) = self.inner.mailbox.priority() else {
             warn!("tell_priority called on actor without a priority channel");
             return Err(Error::PriorityChannelNotEnabled {
                 identity: self.identity(),
@@ -1034,9 +1249,9 @@ impl<T: Actor> ActorRef<T> {
         };
 
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
+            payload: crate::erase_payload::<T, M>(msg),
             reply_channel: None,
-            actor_ref: self.clone(),
+            actor_ref: self.inner.clone(),
             ask_edge: Default::default(),
         };
 
@@ -1045,7 +1260,7 @@ impl<T: Actor> ActorRef<T> {
             "Sending priority tell message"
         );
 
-        let send_fut = priority_sender.send(envelope);
+        let send_fut = priority.send(envelope);
         let result = match tokio::time::timeout(timeout, send_fut).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => {
@@ -1098,7 +1313,9 @@ impl<T: Actor> ActorRef<T> {
     ///
     /// - [`Error::PriorityChannelNotEnabled`] if the actor was spawned without the
     ///   priority channel enabled (not recorded as a dead letter).
-    /// - [`Error::Send`] if the actor has already stopped (recorded as a dead letter).
+    /// - [`Error::Send`] if the priority channel is closed (recorded as a dead letter):
+    ///   the actor has stopped, or is stopping gracefully, which closes this channel
+    ///   before `on_stop` runs.
     /// - [`Error::Timeout`] if the round-trip did not complete within `timeout`
     ///   (recorded as a dead letter).
     /// - [`Error::Receive`] if the reply channel was dropped before a response arrived
@@ -1108,12 +1325,14 @@ impl<T: Actor> ActorRef<T> {
     /// # Panics
     ///
     /// - With the `deadlock-detection` feature enabled, a self-ask (and any
-    ///   `ask` cycle that routes back into the calling actor) through the
-    ///   priority channel panics immediately instead of stalling for `timeout`.
-    /// - When the current runtime was built **without a time driver** (no
-    ///   `enable_time()` / `enable_all()`) and the priority channel is enabled:
-    ///   this method arms a [`tokio::time::timeout`], which panics when no
-    ///   timer is available.
+    ///   `ask` cycle that routes back into the calling actor and is tracked,
+    ///   see [`ask`](Self::ask)) through the priority channel panics
+    ///   immediately instead of stalling for `timeout`. If the channel is
+    ///   already closed, the call returns [`Error::Send`] instead.
+    /// - When the priority channel is enabled and this is polled outside a
+    ///   Tokio runtime, or in a runtime built **without a time driver** (no
+    ///   `enable_time()` / `enable_all()`): this method arms a
+    ///   [`tokio::time::timeout`], which panics when no timer is available.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = "debug",
         name = "actor_ask_priority",
@@ -1131,7 +1350,7 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        self.ask_priority_inner(msg, timeout, Operation::AskPriority)
+        self.ask_priority_inner(msg, timeout, Operation::AskPriority, Timer::Runtime)
             .await
     }
 
@@ -1145,13 +1364,14 @@ impl<T: Actor> ActorRef<T> {
         msg: M,
         timeout: Duration,
         operation: Operation,
+        timer: Timer,
     ) -> Result<T::Reply>
     where
         T: Message<M>,
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        let Some(priority_sender) = self.priority_sender.as_ref() else {
+        let Some(priority) = self.inner.mailbox.priority() else {
             warn!("ask_priority called on actor without a priority channel");
             return Err(Error::PriorityChannelNotEnabled {
                 identity: self.identity(),
@@ -1163,23 +1383,36 @@ impl<T: Actor> ActorRef<T> {
         // channel stalls just like a regular `ask` (here bounded by `timeout`).
         // Register the edge before sending and hold the guard across the wait so
         // the cycle is detected immediately instead of only timing out.
+        //
+        // A graceful stop closes the priority channel before `on_stop` runs. The
+        // send below then fails without waiting, so it cannot close a cycle.
         #[cfg(feature = "deadlock-detection")]
-        let _guard = crate::register_ask_edge(self.identity(), operation.as_str());
+        let _guard = if priority.is_closed() {
+            None
+        } else {
+            crate::register_ask_edge(self.identity(), operation.as_str())
+        };
         #[cfg(feature = "deadlock-detection")]
         let ask_edge = _guard.as_ref().map(|g| g.token());
         #[cfg(not(feature = "deadlock-detection"))]
         let ask_edge = ();
 
-        let result = tokio::time::timeout(timeout, async {
+        let send_and_wait = async {
             let (reply_tx, reply_rx) = oneshot::channel();
             let envelope = MailboxMessage::Envelope {
-                payload: Box::new(msg),
+                payload: crate::erase_payload::<T, M>(msg),
                 reply_channel: Some(reply_tx),
-                actor_ref: self.clone(),
+                actor_ref: self.inner.clone(),
                 ask_edge,
             };
 
-            if priority_sender.send(envelope).await.is_err() {
+            // Dropped after the record, see `ActorRefInner::tell`.
+            if let Err(mut unsent) = priority.send(envelope).await {
+                // The edge goes before the record: the wait is over, and the
+                // actor's `on_stop` may be asking the caller by now.
+                if let MailboxMessage::Envelope { ask_edge, .. } = &mut unsent.0 {
+                    *ask_edge = Default::default();
+                }
                 crate::dead_letter::record::<M>(
                     self.identity(),
                     crate::dead_letter::DeadLetterReason::ActorStopped,
@@ -1194,10 +1427,9 @@ impl<T: Actor> ActorRef<T> {
             match reply_rx.await {
                 Ok(reply_any) => match reply_any.downcast::<T::Reply>() {
                     Ok(reply) => Ok(*reply),
-                    Err(_) => Err(Error::Downcast {
-                        identity: self.identity(),
-                        expected_type: std::any::type_name::<T::Reply>(),
-                    }),
+                    Err(_) => Err(self
+                        .inner
+                        .reply_downcast_failed(std::any::type_name::<T::Reply>())),
                 },
                 Err(_) => {
                     crate::dead_letter::record::<M>(
@@ -1211,10 +1443,17 @@ impl<T: Actor> ActorRef<T> {
                     })
                 }
             }
-        })
-        .await;
+        };
 
-        match result {
+        // Pinned in a block for the reasons given in `ask_timeout_inner`.
+        let outcome = {
+            let send_and_wait = std::pin::pin!(send_and_wait);
+            timer.timeout(timeout, send_and_wait).await
+        };
+        // The wait is over, so the edge goes before the record here as well.
+        #[cfg(feature = "deadlock-detection")]
+        drop(_guard);
+        match outcome {
             Ok(inner) => inner,
             Err(_) => {
                 crate::dead_letter::record::<M>(
@@ -1239,10 +1478,11 @@ impl<T: Actor> ActorRef<T> {
     /// - **Priority slot empty (every context)**: a lock-free `try_send`
     ///   admits the message immediately — no blocking, no thread spawn, no
     ///   `block_in_place`.
-    /// - **Priority slot full, worker of a multi-thread Tokio runtime
-    ///   (including `async fn`)**: uses [`tokio::task::block_in_place`] +
-    ///   [`Handle::block_on`](tokio::runtime::Handle::block_on) to await
-    ///   admission on the caller's runtime. No new thread or runtime is created.
+    /// - **Priority slot full, any thread in the context of a multi-thread
+    ///   Tokio runtime** (a worker, including `async fn`, a `block_on` driver,
+    ///   or a `spawn_blocking` thread): awaits admission on this thread, inside
+    ///   [`tokio::task::block_in_place`]. This thread also keeps the deadline,
+    ///   which therefore does not depend on the caller's runtime.
     /// - **Priority slot full, any other context that may block** (no
     ///   runtime, or a `spawn_blocking` thread of a `current_thread`
     ///   runtime): spawns a short-lived dedicated thread with a temporary
@@ -1251,16 +1491,17 @@ impl<T: Actor> ActorRef<T> {
     ///
     /// # Worker-pool caveat
     ///
-    /// On a multi-thread runtime the `block_in_place` path holds the calling
-    /// worker thread for the duration of the call. Avoid invoking from
-    /// runtimes with very few workers; prefer [`tell_priority`](Self::tell_priority)
-    /// directly from async code where possible.
+    /// With a full priority slot, a call made on a multi-thread runtime's worker
+    /// holds that thread, and enough of them stop the whole runtime until a
+    /// deadline passes; see the same section of [`blocking_ask`](Self::blocking_ask).
+    /// Prefer [`tell_priority`](Self::tell_priority) from async code.
     ///
     /// # Panics
     ///
     /// The conditions below require a full priority slot — the `try_send`
-    /// hot path never blocks, so it never panics. The async counterpart is
-    /// [`tell_priority`](Self::tell_priority).
+    /// hot path never blocks and does not panic by itself. A panic in the `Drop`
+    /// of a message discarded on that path propagates to the caller. The async
+    /// counterpart is [`tell_priority`](Self::tell_priority).
     ///
     #[doc = include_str!("doc/blocking_panics.md")]
     ///
@@ -1273,23 +1514,24 @@ impl<T: Actor> ActorRef<T> {
     /// waiting for admission that only that same loop could make room for; the
     /// call then fails with [`Error::Timeout`] and the loop resumes. `kill()` is
     /// not observed until then (note that `deadlock-detection` only tracks
-    /// `ask` cycles, not `tell`). Prefer the async
-    /// [`tell_priority`](Self::tell_priority) from handler code.
+    /// `ask` cycles, not `tell`). The async
+    /// [`tell_priority`](Self::tell_priority) stalls in the same way; send from
+    /// a spawned task that the handler does not await.
     pub fn blocking_tell_priority<M>(&self, msg: M, timeout: Duration) -> Result<()>
     where
         M: Send + 'static,
         T: Message<M>,
     {
-        let Some(priority_sender) = self.priority_sender.as_ref() else {
+        let Some(priority) = self.inner.mailbox.priority() else {
             return Err(Error::PriorityChannelNotEnabled {
                 identity: self.identity(),
             });
         };
 
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
+            payload: crate::erase_payload::<T, M>(msg),
             reply_channel: None,
-            actor_ref: self.clone(),
+            actor_ref: self.inner.clone(),
             ask_edge: Default::default(),
         };
 
@@ -1298,7 +1540,7 @@ impl<T: Actor> ActorRef<T> {
         // `block_in_place` on multi-thread-runtime workers, which migrates
         // the whole worker loop to another thread and back even when the
         // send itself is immediately ready.
-        let envelope = match priority_sender.try_send(envelope) {
+        let envelope = match priority.try_send(envelope) {
             Ok(()) => return Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 crate::dead_letter::record::<M>(
@@ -1317,9 +1559,15 @@ impl<T: Actor> ActorRef<T> {
 
         // Priority slot occupied: await admission with the timeout.
         let identity = self.identity();
-        let priority_sender = priority_sender.clone();
-        let admit = async move {
-            match tokio::time::timeout(timeout, priority_sender.send(envelope)).await {
+        let inner = Arc::clone(&self.inner);
+        let admit = move |timer: Timer| async move {
+            // Looked up again because `priority` borrows from `self`, and this
+            // future may have to move to another thread.
+            let priority = inner
+                .mailbox
+                .priority()
+                .expect("an actor's priority channel is fixed at spawn");
+            match timer.timeout(timeout, priority.send(envelope)).await {
                 Ok(Ok(())) => {
                     debug!("Blocking priority tell message sent successfully");
                     Ok(())
@@ -1355,17 +1603,16 @@ impl<T: Actor> ActorRef<T> {
             }
         };
 
-        // On a multi-thread-runtime worker, reuse the caller's runtime;
-        // otherwise the bounded wait needs a timer, so spawn a dedicated
-        // thread with a temporary runtime.
+        // In a multi-thread runtime, wait on this thread; otherwise spawn a
+        // dedicated one.
         match current_multi_thread_handle() {
-            Some(handle) => block_on_current_runtime(handle, admit),
+            Some(_) => block_on_with_deadline(timeout, admit),
             None => run_blocking_with_runtime(
                 identity,
                 Operation::BlockingTellPriority,
                 std::any::type_name::<M>(),
                 "Priority blocking thread terminated unexpectedly",
-                admit,
+                admit(Timer::Runtime),
             ),
         }
     }
@@ -1375,23 +1622,23 @@ impl<T: Actor> ActorRef<T> {
     ///
     /// # Execution paths
     ///
-    /// - **Worker of a multi-thread Tokio runtime (including `async fn`)**: uses
-    ///   [`tokio::task::block_in_place`] + [`Handle::block_on`](tokio::runtime::Handle::block_on)
-    ///   to reuse the caller's runtime. No new thread or runtime is created.
+    /// - **Any thread in the context of a multi-thread Tokio runtime** (a worker,
+    ///   including `async fn`, a `block_on` driver, or a `spawn_blocking` thread):
+    ///   awaits the reply on this thread, inside
+    ///   [`tokio::task::block_in_place`]. This thread also keeps the deadline,
+    ///   which therefore does not depend on the caller's runtime.
     /// - **Any other context that may block** (no runtime, or a
     ///   `spawn_blocking` thread of a `current_thread` runtime): spawns a
     ///   short-lived dedicated thread with a temporary single-thread runtime
     ///   to await the reply with the timeout. Contexts that may *not* block
     ///   panic instead — see [§ Panics](#panics).
     ///
-    /// Unlike the `tell` variants, `ask` cannot take a `try_send` fast path
-    /// because a sync `recv_timeout` for the reply channel is unavailable.
-    ///
     /// # Worker-pool caveat
     ///
-    /// On a multi-thread runtime the `block_in_place` path holds the calling
-    /// worker thread for the duration of the call. Avoid invoking from
-    /// runtimes with very few workers.
+    /// A call made on a multi-thread runtime's worker holds that thread, and
+    /// enough of them stop the whole runtime until a deadline passes; see the
+    /// same section of [`blocking_ask`](Self::blocking_ask). Prefer
+    /// [`ask_priority`](Self::ask_priority) from async code.
     ///
     /// # Panics
     ///
@@ -1401,9 +1648,11 @@ impl<T: Actor> ActorRef<T> {
     /// [`ask_priority`](Self::ask_priority).
     ///
     /// - With the `deadlock-detection` feature enabled, a self-ask (and any
-    ///   `ask` cycle that routes back into the calling actor) through the
-    ///   priority channel panics immediately instead of stalling for `timeout`
-    ///   (see the deadlock warning below).
+    ///   `ask` cycle that routes back into the calling actor and is tracked,
+    ///   see [`ask`](Self::ask)) through the priority channel panics
+    ///   immediately instead of stalling for `timeout`
+    ///   (see the deadlock warning below). If the channel is already closed, the
+    ///   call returns [`Error::Send`] instead.
     #[doc = include_str!("doc/blocking_panics.md")]
     ///
     /// # Deadlock warning
@@ -1415,26 +1664,27 @@ impl<T: Actor> ActorRef<T> {
     /// that same loop could produce; the call then fails with
     /// [`Error::Timeout`] and the loop resumes. `kill()` is not observed until
     /// then. Enable the `deadlock-detection` feature to turn such a cycle into
-    /// an immediate panic instead, or use the async
-    /// [`ask_priority`](Self::ask_priority) from handler code.
+    /// an immediate panic instead. The async
+    /// [`ask_priority`](Self::ask_priority) stalls in the same way; use
+    /// [`tell`](Self::tell), or send from a spawned task that the handler does
+    /// not await.
     pub fn blocking_ask_priority<M>(&self, msg: M, timeout: Duration) -> Result<T::Reply>
     where
         T: Message<M>,
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        if self.priority_sender.is_none() {
+        if self.inner.mailbox.priority().is_none() {
             return Err(Error::PriorityChannelNotEnabled {
                 identity: self.identity(),
             });
         }
 
-        // Fast path: caller is inside a multi-thread runtime. Reuse it.
-        if let Some(handle) = current_multi_thread_handle() {
-            return block_on_current_runtime(
-                handle,
-                self.ask_priority_inner(msg, timeout, Operation::BlockingAskPriority),
-            );
+        // Fast path: caller is inside a multi-thread runtime. Wait on this thread.
+        if current_multi_thread_handle().is_some() {
+            return block_on_with_deadline(timeout, |timer| {
+                self.ask_priority_inner(msg, timeout, Operation::BlockingAskPriority, timer)
+            });
         }
 
         let self_clone = self.clone();
@@ -1445,7 +1695,12 @@ impl<T: Actor> ActorRef<T> {
             "Priority blocking thread terminated unexpectedly",
             async move {
                 self_clone
-                    .ask_priority_inner(msg, timeout, Operation::BlockingAskPriority)
+                    .ask_priority_inner(
+                        msg,
+                        timeout,
+                        Operation::BlockingAskPriority,
+                        Timer::Runtime,
+                    )
                     .await
             },
         )
@@ -1456,7 +1711,9 @@ impl<T: Actor> ActorRef<T> {
     /// The actor stops as soon as it returns to its message loop: any messages still
     /// queued in the mailbox are discarded without being processed (the physical
     /// drain — and their dead-letter records — happens after `on_stop(killed = true)`
-    /// returns), and the actor's final result indicates it was killed.
+    /// returns), and the actor's final result indicates it was killed. With tokio
+    /// older than 1.44, up to 256 idle events can still run before it stops; see
+    /// "Priority relative to messages" in [`on_idle`](crate::Actor::on_idle).
     ///
     /// **Cooperative, not preemptive.** `kill()` cannot interrupt a message handler
     /// (or [`on_idle`](crate::Actor::on_idle)) that is *already executing* — the
@@ -1493,7 +1750,11 @@ impl<T: Actor> ActorRef<T> {
         info!(actor_id = %self.identity(), "Killing actor");
 
         // Use the dedicated terminate_sender with try_send
-        match self.terminate_sender.try_send(ControlSignal::Terminate) {
+        match self
+            .inner
+            .terminate_sender
+            .try_send(ControlSignal::Terminate)
+        {
             Ok(_) => {
                 info!(
                     "Kill signal enqueued; takes effect when the actor next polls control \
@@ -1501,7 +1762,8 @@ impl<T: Actor> ActorRef<T> {
                 );
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                // The channel has capacity 1, so Full means a Terminate is already queued.
+                // Another `kill()` has taken the only slot. Its signal is queued, or
+                // about to be: see `ActorRefInner::kill_in_progress`.
                 warn!("Failed to send Terminate to actor {}: terminate mailbox is full. Actor is likely already being terminated.", self.identity());
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -1536,31 +1798,32 @@ impl<T: Actor> ActorRef<T> {
     /// unrecoverable deadlock, identical to a full-mailbox self-[`tell`](Self::tell):
     /// the loop that would free a slot is parked awaiting that handler, and
     /// [`kill`](Self::kill) cannot interrupt it. With the `deadlock-detection`
-    /// feature enabled this panics immediately instead of hanging.
+    /// feature enabled this panics immediately instead of hanging, even if the
+    /// caller bounds the wait with an outer `timeout` or `select!`.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(level = "info", name = "actor_stop", skip(self))
     )]
     pub async fn stop(&self) {
-        let stop_msg = MailboxMessage::StopGracefully(self.clone());
+        let stop_msg = MailboxMessage::StopGracefully(self.inner.clone());
 
-        // Deadlock detection: probe admission first; see `tell_inner`. A
+        // Deadlock detection: probe admission first; see `ActorRefInner::tell`. A
         // `Closed` result falls through to `send().await`, which fails fast on
         // the standard already-stopped path below.
         #[cfg(feature = "deadlock-detection")]
-        let stop_msg = match self.sender.try_send(stop_msg) {
+        let stop_msg = match self.inner.mailbox.regular().try_send(stop_msg) {
             Ok(()) => {
                 info!(actor_id = %self.identity(), "Actor stop signal sent successfully");
                 return;
             }
             Err(mpsc::error::TrySendError::Full(m)) => {
-                self.panic_if_self_send_on_full("stop");
+                self.inner.panic_if_self_send_on_full("stop");
                 m
             }
             Err(mpsc::error::TrySendError::Closed(m)) => m,
         };
 
-        match self.sender.send(stop_msg).await {
+        match self.inner.mailbox.regular().send(stop_msg).await {
             Ok(_) => {
                 info!(actor_id = %self.identity(), "Actor stop signal sent successfully");
             }
@@ -1584,10 +1847,12 @@ impl<T: Actor> ActorRef<T> {
     /// - **Mailbox has room (every context)**: a lock-free `try_send` completes
     ///   the call immediately — no blocking, no thread spawn, no
     ///   `block_in_place`.
-    /// - **Mailbox full, worker of a multi-thread Tokio runtime (including
-    ///   `async fn`)**: uses [`tokio::task::block_in_place`] +
-    ///   [`Handle::block_on`](tokio::runtime::Handle::block_on) to await
-    ///   admission on the caller's runtime. No new thread or runtime is created.
+    /// - **Mailbox full, any thread in the context of a multi-thread Tokio
+    ///   runtime** (a worker, including `async fn`, a `block_on` driver, or a
+    ///   `spawn_blocking` thread): awaits admission on this thread, inside
+    ///   [`tokio::task::block_in_place`]. With `timeout: Some(_)` this thread
+    ///   also keeps the deadline, which therefore does not depend on the
+    ///   caller's runtime.
     /// - **Mailbox full, `timeout: Some(_)`, any other context that may
     ///   block** (no runtime, or a `spawn_blocking` thread of a
     ///   `current_thread` runtime): spawns a short-lived dedicated thread with
@@ -1599,25 +1864,27 @@ impl<T: Actor> ActorRef<T> {
     ///
     /// # Performance Considerations
     ///
-    /// The slow-path fallbacks (mailbox full outside a multi-thread runtime)
-    /// incur:
+    /// With room in the mailbox the call is sub-microsecond. With a full mailbox
+    /// it waits until the message is admitted; a multi-thread runtime's worker
+    /// also pays a few microseconds for `block_in_place`. Outside a multi-thread
+    /// runtime, `Some(timeout)` additionally incurs:
     /// - **Thread creation**: ~50-200μs depending on the platform
     /// - **Tokio runtime creation**: ~1-10μs for a single-threaded runtime
     ///
-    /// All other execution paths above are sub-microsecond.
-    ///
     /// # Worker-pool caveat
     ///
-    /// On a multi-thread runtime the `block_in_place` path holds the calling
-    /// worker thread for the duration of the call. Avoid invoking from
-    /// runtimes with very few workers; prefer [`tell`](Self::tell) directly
-    /// from async code where possible.
+    /// With a full mailbox, a call made on a multi-thread runtime's worker holds
+    /// that thread, and enough of them stop the whole runtime until a deadline
+    /// passes — with `timeout: None`, forever; see the same section of
+    /// [`blocking_ask`](Self::blocking_ask). Prefer
+    /// [`tell`](Self::tell) from async code.
     ///
     /// # Panics
     ///
     /// The conditions below require a full mailbox — the `try_send` hot path
-    /// never blocks, so it never panics. The async counterpart is
-    /// [`tell`](Self::tell).
+    /// never blocks and does not panic by itself. A panic in the `Drop` of a
+    /// message discarded on that path propagates to the caller. The async
+    /// counterpart is [`tell`](Self::tell).
     ///
     #[doc = include_str!("doc/blocking_panics.md")]
     ///
@@ -1631,8 +1898,9 @@ impl<T: Actor> ActorRef<T> {
     /// unrecoverable hang that `kill()` cannot interrupt; with `Some(timeout)`,
     /// a stall for the whole timeout that ends in [`Error::Timeout`] (note that `deadlock-detection` only tracks
     /// `ask` cycles, not `tell`; with that feature enabled, a timeout-less
-    /// blocking self-send on a full mailbox panics instead of hanging). Prefer
-    /// the async [`tell`](Self::tell) from handler code.
+    /// blocking self-send on a full mailbox panics instead of hanging). The
+    /// async [`tell`](Self::tell) waits in the same way; send from a spawned
+    /// task that the handler does not await.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = "debug",
         name = "actor_blocking_tell",
@@ -1649,9 +1917,9 @@ impl<T: Actor> ActorRef<T> {
         T: Message<M>,
     {
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
-            reply_channel: None,     // reply_channel is None for tell
-            actor_ref: self.clone(), // Include the actor ref for context
+            payload: crate::erase_payload::<T, M>(msg),
+            reply_channel: None,           // reply_channel is None for tell
+            actor_ref: self.inner.clone(), // Include the actor ref for context
             ask_edge: Default::default(),
         };
 
@@ -1662,7 +1930,7 @@ impl<T: Actor> ActorRef<T> {
         // `block_in_place` on multi-thread-runtime workers, which migrates
         // the whole worker loop to another thread and back (microseconds of
         // scheduler churn) even when the send itself is immediately ready.
-        let envelope = match self.sender.try_send(envelope) {
+        let envelope = match self.inner.mailbox.regular().try_send(envelope) {
             Ok(()) => {
                 debug!("Blocking tell message sent successfully");
                 return Ok(());
@@ -1684,7 +1952,7 @@ impl<T: Actor> ActorRef<T> {
                 // same unrecoverable deadlock as the async `tell` case.
                 #[cfg(feature = "deadlock-detection")]
                 if timeout.is_none() {
-                    self.panic_if_self_send_on_full("blocking_tell");
+                    self.inner.panic_if_self_send_on_full("blocking_tell");
                 }
                 env
             }
@@ -1694,9 +1962,10 @@ impl<T: Actor> ActorRef<T> {
         let identity = self.identity();
         match timeout {
             Some(timeout) => {
-                let sender = self.sender.clone();
-                let admit = async move {
-                    match tokio::time::timeout(timeout, sender.send(envelope)).await {
+                let inner = Arc::clone(&self.inner);
+                let admit = move |timer: Timer| async move {
+                    let mailbox = inner.mailbox.regular();
+                    match timer.timeout(timeout, mailbox.send(envelope)).await {
                         Ok(Ok(())) => {
                             debug!("Blocking tell message sent successfully");
                             Ok(())
@@ -1731,24 +2000,24 @@ impl<T: Actor> ActorRef<T> {
                         }
                     }
                 };
-                // On a multi-thread-runtime worker, reuse the caller's runtime;
-                // otherwise the bounded wait needs a timer, so spawn a
-                // dedicated thread with a temporary runtime.
+                // In a multi-thread runtime, wait on this thread; otherwise
+                // spawn a dedicated one.
                 match current_multi_thread_handle() {
-                    Some(handle) => block_on_current_runtime(handle, admit),
+                    Some(_) => block_on_with_deadline(timeout, admit),
                     None => run_blocking_with_runtime(
                         identity,
                         Operation::BlockingTell,
                         std::any::type_name::<M>(),
                         "Timeout thread terminated unexpectedly",
-                        admit,
+                        admit(Timer::Runtime),
                     ),
                 }
             }
             None => {
                 if let Some(handle) = current_multi_thread_handle() {
                     return block_on_current_runtime(handle, async {
-                        self.sender.send(envelope).await.map_err(|_| {
+                        let mailbox = self.inner.mailbox.regular();
+                        mailbox.send(envelope).await.map_err(|_| {
                             crate::dead_letter::record::<M>(
                                 identity,
                                 crate::dead_letter::DeadLetterReason::ActorStopped,
@@ -1771,7 +2040,8 @@ impl<T: Actor> ActorRef<T> {
                 // actor. Do NOT route around that panic with a dedicated
                 // thread: the park would turn the loud failure into a silent,
                 // kill-proof deadlock of every actor on the caller's runtime.
-                let result = self.sender.blocking_send(envelope).map_err(|_| {
+                let mailbox = self.inner.mailbox.regular();
+                let result = mailbox.blocking_send(envelope).map_err(|_| {
                     crate::dead_letter::record::<M>(
                         identity,
                         crate::dead_letter::DeadLetterReason::ActorStopped,
@@ -1802,35 +2072,45 @@ impl<T: Actor> ActorRef<T> {
     ///
     /// # Execution paths
     ///
-    /// - **Worker of a multi-thread Tokio runtime (including `async fn`)**: uses
-    ///   [`tokio::task::block_in_place`] + [`Handle::block_on`](tokio::runtime::Handle::block_on)
-    ///   to reuse the caller's runtime. No new thread or runtime is created.
+    /// - **Any thread in the context of a multi-thread Tokio runtime** (a worker,
+    ///   including `async fn`, a `block_on` driver, or a `spawn_blocking` thread):
+    ///   awaits the reply on this thread, inside
+    ///   [`tokio::task::block_in_place`]. With `timeout: Some(_)` this thread
+    ///   also keeps the deadline, which therefore does not depend on the
+    ///   caller's runtime.
     /// - **`timeout: Some(_)`, any other context that may block** (no
     ///   runtime, or a `spawn_blocking` thread of a `current_thread`
     ///   runtime): spawns a short-lived dedicated thread with a temporary
-    ///   single-thread runtime to await the reply with the timeout. Unlike
-    ///   the `tell` variants, no `try_send` fast path is possible because a
-    ///   sync `recv_timeout` for the reply channel is unavailable. Contexts
+    ///   single-thread runtime to await the reply with the timeout. Contexts
     ///   that may *not* block panic instead — see [§ Panics](#panics).
     /// - **`timeout: None`, same blockable contexts**: uses Tokio's
     ///   `blocking_send` and `blocking_recv` directly; blocks indefinitely
     ///   until the reply arrives.
     ///
+    /// The dedicated thread, which the other `blocking_*` methods use as well,
+    /// records dead letters and logs in the caller's current span. A subscriber
+    /// installed with [`with_default`](tracing::subscriber::with_default) does
+    /// not receive them.
+    ///
     /// # Performance Considerations
     ///
-    /// The slow-path fallbacks (dedicated thread + temporary runtime) incur:
+    /// Every path waits for mailbox admission and for the actor's reply; a
+    /// multi-thread runtime's worker also pays a few microseconds for
+    /// `block_in_place`. Outside a multi-thread runtime, `Some(timeout)`
+    /// additionally incurs:
     /// - **Thread creation**: ~50-200μs depending on the platform
     /// - **Tokio runtime creation**: ~1-10μs for a single-threaded runtime
     ///
-    /// All other execution paths above are sub-microsecond plus the actor's
-    /// own reply latency.
-    ///
     /// # Worker-pool caveat
     ///
-    /// On a multi-thread runtime the `block_in_place` path holds the calling
-    /// worker thread for the duration of the call. Avoid invoking from
-    /// runtimes with very few workers; prefer [`ask`](Self::ask) directly
-    /// from async code where possible.
+    /// A call made on a multi-thread runtime's worker holds that thread until it
+    /// returns, and the runtime takes a thread from its blocking pool
+    /// (`max_blocking_threads`, 512 by default) to replace it. Once the pool is
+    /// used up and every worker is held, no thread is left to run any task, the
+    /// target actor included: the whole runtime stops until a deadline passes —
+    /// with `timeout: None`, forever. Prefer [`ask`](Self::ask) from async code,
+    /// or call from a [`spawn_blocking`](tokio::task::spawn_blocking) thread,
+    /// which holds no worker.
     ///
     /// # Panics
     ///
@@ -1839,9 +2119,9 @@ impl<T: Actor> ActorRef<T> {
     /// awaited. The async counterpart is [`ask`](Self::ask).
     ///
     /// - With the `deadlock-detection` feature enabled, a self-ask (and any
-    ///   `ask` cycle that routes back into the calling actor) panics
-    ///   immediately instead of hanging or stalling for `timeout`
-    ///   (see the deadlock warning below).
+    ///   `ask` cycle that routes back into the calling actor and is tracked,
+    ///   see [`ask`](Self::ask)) panics immediately instead of hanging
+    ///   or stalling for `timeout` (see the deadlock warning below).
     #[doc = include_str!("doc/blocking_panics.md")]
     ///
     /// # Deadlock warning
@@ -1854,7 +2134,9 @@ impl<T: Actor> ActorRef<T> {
     /// cannot interrupt; with `Some(timeout)`, a stall for the whole timeout
     /// that ends in [`Error::Timeout`]. Enable
     /// the `deadlock-detection` feature to turn such a cycle into an immediate
-    /// panic instead, or use the async [`ask`](Self::ask) from handler code.
+    /// panic instead. The async [`ask`](Self::ask) waits in the same way; use
+    /// [`tell`](Self::tell), or send from a spawned task that the handler does
+    /// not await.
     #[cfg_attr(feature = "tracing", tracing::instrument(
         level = "debug",
         name = "actor_blocking_ask",
@@ -1872,17 +2154,18 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        // Fast path: caller is inside a multi-thread runtime. Reuse it via
-        // `block_in_place` + `Handle::block_on` instead of spawning a new
-        // thread and runtime. Safe to call from async contexts on a
-        // multi-thread runtime.
+        // Fast path: caller is inside a multi-thread runtime. Wait on this
+        // thread inside `block_in_place` instead of spawning a new one. Safe to
+        // call from async contexts on a multi-thread runtime.
         if let Some(handle) = current_multi_thread_handle() {
-            return block_on_current_runtime(handle, async {
-                match timeout {
-                    Some(t) => self.ask_timeout_inner(msg, t, Operation::BlockingAsk).await,
-                    None => self.ask_inner(msg, Operation::BlockingAsk).await,
+            return match timeout {
+                Some(t) => block_on_with_deadline(t, |timer| {
+                    self.ask_timeout_inner(msg, t, Operation::BlockingAsk, timer)
+                }),
+                None => {
+                    block_on_current_runtime(handle, self.ask_inner(msg, Operation::BlockingAsk))
                 }
-            });
+            };
         }
 
         match timeout {
@@ -1900,6 +2183,14 @@ impl<T: Actor> ActorRef<T> {
     {
         debug!("Sending blocking ask message and waiting for reply");
 
+        // Deadlock detection: see `ActorRefInner::ask`.
+        #[cfg(feature = "deadlock-detection")]
+        let _guard = crate::register_ask_edge(self.identity(), Operation::BlockingAsk.as_str());
+        #[cfg(feature = "deadlock-detection")]
+        let ask_edge = _guard.as_ref().map(|g| g.token());
+        #[cfg(not(feature = "deadlock-detection"))]
+        let ask_edge = ();
+
         // `blocking_send`/`blocking_recv` carry tokio's own guard: in any
         // async context (a `current_thread` runtime worker, or a thread
         // driving `block_on`) they panic with "Cannot block the current
@@ -1911,13 +2202,14 @@ impl<T: Actor> ActorRef<T> {
         // is admitted, so it has no side effects.
         let (reply_tx, reply_rx) = oneshot::channel();
         let envelope = MailboxMessage::Envelope {
-            payload: Box::new(msg),
+            payload: crate::erase_payload::<T, M>(msg),
             reply_channel: Some(reply_tx),
-            actor_ref: self.clone(), // Include the actor ref for context
-            ask_edge: Default::default(),
+            actor_ref: self.inner.clone(), // Include the actor ref for context
+            ask_edge,
         };
 
-        self.sender.blocking_send(envelope).map_err(|_| {
+        let mailbox = self.inner.mailbox.regular();
+        mailbox.blocking_send(envelope).map_err(|_| {
             crate::dead_letter::record::<M>(
                 self.identity(),
                 crate::dead_letter::DeadLetterReason::ActorStopped,
@@ -1940,16 +2232,9 @@ impl<T: Actor> ActorRef<T> {
                         debug!("Blocking ask reply received successfully");
                         Ok(*reply)
                     }
-                    Err(_) => {
-                        warn!(
-                            expected_type = %std::any::type_name::<T::Reply>(),
-                            "Blocking ask reply type downcast failed"
-                        );
-                        Err(Error::Downcast {
-                            identity: self.identity(),
-                            expected_type: std::any::type_name::<T::Reply>(),
-                        })
-                    }
+                    Err(_) => Err(self
+                        .inner
+                        .reply_downcast_failed(std::any::type_name::<T::Reply>())),
                 }
             }
             Err(_recv_err) => {
@@ -1985,7 +2270,7 @@ impl<T: Actor> ActorRef<T> {
             "Timeout thread terminated unexpectedly",
             async move {
                 self_clone
-                    .ask_timeout_inner(msg, timeout, Operation::BlockingAsk)
+                    .ask_timeout_inner(msg, timeout, Operation::BlockingAsk, Timer::Runtime)
                     .await
             },
         )
@@ -2051,6 +2336,23 @@ impl<T: Actor> ActorRef<T> {
     /// which provides detailed information about task failures, such as whether
     /// the task was cancelled or panicked.
     ///
+    /// # Deadlock warning (self-ask)
+    ///
+    /// The message is sent with [`ask`](Self::ask), so calling this on the
+    /// actor's **own** `ActorRef` from inside one of its handlers or lifecycle
+    /// hooks is the same unrecoverable deadlock, **even when the mailbox is
+    /// empty**, and [`kill`](Self::kill) cannot interrupt it. Use
+    /// [`tell`](Self::tell), or send from a spawned task that the handler does
+    /// not await.
+    ///
+    /// # Panics
+    ///
+    /// With the `deadlock-detection` feature enabled, on the same `ask` cycles
+    /// as [`ask`](Self::ask). The wait for the spawned task, which starts
+    /// once the `JoinHandle` has arrived, is not tracked: if that task sends an
+    /// `ask` to an actor whose handler is waiting here, both hang without a
+    /// panic.
+    ///
     /// # Cancellation safety
     ///
     /// Dropping this future mid-flight (e.g. wrapping it in
@@ -2115,7 +2417,7 @@ impl<T: Actor> ActorRef<T> {
     /// ```
     #[cfg(feature = "metrics")]
     pub fn metrics(&self) -> crate::MetricsSnapshot {
-        self.metrics.snapshot()
+        self.inner.metrics.snapshot()
     }
 
     /// Returns the number of **regular-mailbox** messages processed by this
@@ -2125,23 +2427,28 @@ impl<T: Actor> ActorRef<T> {
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn message_count(&self) -> u64 {
-        self.metrics.message_count()
+        self.inner.metrics.message_count()
     }
 
-    /// Returns the average message processing time.
+    /// Returns the average processing time of **regular-mailbox** messages; see
+    /// [`avg_priority_processing_time`](Self::avg_priority_processing_time) for
+    /// priority messages.
     ///
-    /// Returns `Duration::ZERO` if no messages have been processed yet.
+    /// Returns `Duration::ZERO` if no such message has been processed yet.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn avg_processing_time(&self) -> std::time::Duration {
-        self.metrics.avg_processing_time()
+        self.inner.metrics.avg_processing_time()
     }
 
-    /// Returns the maximum message processing time observed.
+    /// Returns the maximum processing time observed for a **regular-mailbox**
+    /// message; see
+    /// [`max_priority_processing_time`](Self::max_priority_processing_time) for
+    /// priority messages.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn max_processing_time(&self) -> std::time::Duration {
-        self.metrics.max_processing_time()
+        self.inner.metrics.max_processing_time()
     }
 
     /// Returns the total number of priority messages processed by this actor.
@@ -2151,53 +2458,55 @@ impl<T: Actor> ActorRef<T> {
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn priority_message_count(&self) -> u64 {
-        self.metrics.priority_message_count()
+        self.inner.metrics.priority_message_count()
     }
 
     /// Returns the average priority message processing time.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn avg_priority_processing_time(&self) -> std::time::Duration {
-        self.metrics.avg_priority_processing_time()
+        self.inner.metrics.avg_priority_processing_time()
     }
 
     /// Returns the maximum priority message processing time observed.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn max_priority_processing_time(&self) -> std::time::Duration {
-        self.metrics.max_priority_processing_time()
+        self.inner.metrics.max_priority_processing_time()
     }
 
-    /// Returns the total number of idle events dispatched to
-    /// [`Actor::on_idle`](crate::Actor::on_idle).
+    /// Returns the total number of idle events processed by
+    /// [`Actor::on_idle`](crate::Actor::on_idle) (successful returns only).
     ///
     /// Always `0` for actors spawned without
     /// [`SpawnOptions::with_idle`](crate::SpawnOptions::with_idle).
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn idle_event_count(&self) -> u64 {
-        self.metrics.idle_event_count()
+        self.inner.metrics.idle_event_count()
     }
 
-    /// Returns the average `on_idle` processing time per dispatched event.
+    /// Returns the average `on_idle` processing time per event (successful
+    /// returns only).
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn avg_idle_processing_time(&self) -> std::time::Duration {
-        self.metrics.avg_idle_processing_time()
+        self.inner.metrics.avg_idle_processing_time()
     }
 
-    /// Returns the maximum `on_idle` processing time observed.
+    /// Returns the maximum `on_idle` processing time observed (successful
+    /// returns only).
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn max_idle_processing_time(&self) -> std::time::Duration {
-        self.metrics.max_idle_processing_time()
+        self.inner.metrics.max_idle_processing_time()
     }
 
     /// Returns the time elapsed since the actor started.
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn uptime(&self) -> std::time::Duration {
-        self.metrics.uptime()
+        self.inner.metrics.uptime()
     }
 
     /// Returns the timestamp of the last completed unit of work — a message
@@ -2207,22 +2516,14 @@ impl<T: Actor> ActorRef<T> {
     #[cfg(feature = "metrics")]
     #[inline]
     pub fn last_activity(&self) -> Option<std::time::SystemTime> {
-        self.metrics.last_activity()
+        self.inner.metrics.last_activity()
     }
 }
 
 impl<T: Actor> Clone for ActorRef<T> {
     #[inline]
     fn clone(&self) -> Self {
-        ActorRef {
-            id: self.id,
-            sender: self.sender.clone(),
-            priority_sender: self.priority_sender.clone(),
-            terminate_sender: self.terminate_sender.clone(),
-            idle_subscribe_sender: self.idle_subscribe_sender.clone(),
-            #[cfg(feature = "metrics")]
-            metrics: self.metrics.clone(),
-        }
+        ActorRef::from_inner(Arc::clone(&self.inner))
     }
 }
 
@@ -2358,18 +2659,16 @@ impl<T: Actor> From<IdleSubscribeError<T>> for Error {
 pub struct ActorWeak<T: Actor> {
     /// The unique identifier for this actor instance
     id: Identity,
-    /// Weak reference to the actor's mailbox sender
-    sender: tokio::sync::mpsc::WeakSender<MailboxMessage<T>>,
-    /// Weak reference to the actor's optional priority sender (None if priority disabled)
-    priority_sender: Option<tokio::sync::mpsc::WeakSender<MailboxMessage<T>>>,
-    /// Weak reference to the actor's terminate signal sender
-    terminate_sender: tokio::sync::mpsc::WeakSender<ControlSignal>,
-    /// Weak reference to the actor's optional idle-subscribe channel sender
-    /// (None if the idle channel was not enabled via `SpawnOptions::with_idle()`).
-    idle_subscribe_sender: Option<tokio::sync::mpsc::WeakSender<IdleEventStream<T>>>,
+    /// Weak reference to the sender set that every strong [`ActorRef`] of
+    /// this actor shares. It upgrades while at least one of them exists
+    /// (mailbox envelopes not yet processed count as well, since each holds
+    /// the same `Arc`).
+    inner: Weak<ActorRefInner>,
     /// Strong reference to metrics (survives actor drop for post-mortem analysis)
     #[cfg(feature = "metrics")]
     metrics: Arc<MetricsCollector>,
+    /// See the field of the same name on [`ActorRef`].
+    _actor: PhantomData<fn(T) -> T>,
 }
 
 // Manual `Debug` for the same reason as [`ActorRef`]: avoid the derive's
@@ -2377,11 +2676,7 @@ pub struct ActorWeak<T: Actor> {
 impl<T: Actor> fmt::Debug for ActorWeak<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("ActorWeak");
-        s.field("id", &self.id)
-            .field("sender", &self.sender)
-            .field("priority_sender", &self.priority_sender)
-            .field("terminate_sender", &self.terminate_sender)
-            .field("idle_subscribe_sender", &self.idle_subscribe_sender);
+        s.field("id", &self.id).field("inner", &self.inner);
         #[cfg(feature = "metrics")]
         s.field("metrics", &self.metrics);
         s.finish()
@@ -2398,53 +2693,25 @@ impl<T: Actor> ActorWeak<T> {
     /// will be processed: after `stop()`/`kill()` is observed, a `tell` through the returned
     /// reference can still return `Ok` and then be discarded at shutdown.
     ///
-    /// The priority and idle-subscribe channels are treated as *secondary* channels: if the
-    /// original actor was spawned with one of them enabled but every strong sender for it has
-    /// been dropped, `upgrade()` still succeeds. The resulting [`ActorRef`] reports the channel
-    /// as absent ([`has_priority_channel()`](ActorRef::has_priority_channel) /
-    /// [`has_idle_channel()`](ActorRef::has_idle_channel) returning `false`): priority calls
-    /// fail with [`Error::PriorityChannelNotEnabled`](crate::Error::PriorityChannelNotEnabled),
-    /// and [`subscribe_idle`](ActorRef::subscribe_idle) fails with an [`IdleSubscribeError`]
-    /// carrying [`Error::IdleChannelNotEnabled`](crate::Error::IdleChannelNotEnabled).
+    /// The runtime holds strong references of its own: one until `on_start` returns, and
+    /// one in every message or stop signal that is queued or being handled. `upgrade()` can
+    /// therefore still return `Some` after the caller's last [`ActorRef`] is dropped.
     ///
-    /// The mailbox and terminate channels are the *primary* channels and must both upgrade for
-    /// `upgrade()` to succeed. In practice their strong-sender counts move in lockstep — every
-    /// [`ActorRef`] clone owns one of each — so they live and die together; the joint check is
-    /// defensive rather than restrictive.
-    ///
-    /// Besides the reference counts, this also fails once the actor's runtime
-    /// loop has exited and closed its channel receivers (graceful stop, kill,
-    /// or a lifecycle failure) — even while strong [`ActorRef`] clones still
-    /// linger in registries elsewhere. A reference to a fully stopped actor
-    /// can only fail every call, so handing one out would just defer the error
-    /// and make `upgrade()` disagree with [`ActorRef::is_alive`].
+    /// Every strong [`ActorRef`] of an actor shares one set of channel senders (mailbox,
+    /// terminate, and the priority and idle-subscribe senders when enabled at spawn), so
+    /// the senders exist together and are released together when the last strong reference
+    /// is dropped. The upgraded [`ActorRef`] is another reference to that same set: its
+    /// [`has_priority_channel()`](ActorRef::has_priority_channel) and
+    /// [`has_idle_channel()`](ActorRef::has_idle_channel) report what was requested at spawn.
     #[inline]
     pub fn upgrade(&self) -> Option<ActorRef<T>> {
-        // Try to upgrade the two primary channel senders (mailbox, terminate).
-        // The priority and idle-subscribe channels, when present, are best-effort.
-        let sender = self.sender.upgrade()?;
-        let terminate_sender = self.terminate_sender.upgrade()?;
+        // Fails once no strong `ActorRef` (and no unprocessed envelope) holds
+        // the shared sender set.
+        let inner = self.inner.upgrade()?;
         // Strong refs lingering after the runtime loop exited keep the
-        // refcounts positive, but the closed receivers reveal the actor is
+        // refcount positive, but the closed receivers reveal the actor is
         // gone for good.
-        if sender.is_closed() || terminate_sender.is_closed() {
-            return None;
-        }
-        let priority_sender = self.priority_sender.as_ref().and_then(|s| s.upgrade());
-        let idle_subscribe_sender = self
-            .idle_subscribe_sender
-            .as_ref()
-            .and_then(|s| s.upgrade());
-
-        Some(ActorRef {
-            id: self.id,
-            sender,
-            priority_sender,
-            terminate_sender,
-            idle_subscribe_sender,
-            #[cfg(feature = "metrics")]
-            metrics: self.metrics.clone(),
-        })
+        inner.is_alive().then(|| ActorRef::from_inner(inner))
     }
 
     /// Returns the unique ID of the actor this weak reference points to.
@@ -2455,10 +2722,11 @@ impl<T: Actor> ActorWeak<T> {
     /// Checks if the actor might still be alive.
     ///
     /// Performs the same check as [`upgrade`](ActorWeak::upgrade). Returns
-    /// `false` once every strong reference has been dropped, or once the actor's
-    /// runtime loop has exited and closed its channels (graceful stop, kill, or
-    /// a lifecycle failure) — the latter catches fully stopped actors whose
-    /// strong [`ActorRef`] clones still linger in registries, matching
+    /// `false` once every strong reference has been dropped (including the ones
+    /// the runtime holds, see `upgrade`), or once the actor's runtime loop has
+    /// exited and closed its channels (graceful stop, kill, or a lifecycle
+    /// failure) — the latter catches fully stopped actors whose strong
+    /// [`ActorRef`] clones still linger in registries, matching
     /// [`ActorRef::is_alive`]. As with `upgrade`, `false` does not mean the
     /// actor value has been dropped (`on_stop` can still be running), and
     /// `true` does not mean a message will be processed (after
@@ -2472,16 +2740,7 @@ impl<T: Actor> ActorWeak<T> {
     /// lifecycle failure. To confirm processing, use `ask` and check the reply.
     #[inline]
     pub fn is_alive(&self) -> bool {
-        // Mirror the exact check `upgrade()` performs (primary senders
-        // upgradable + receivers not closed) so the two calls cannot
-        // disagree. The priority and idle-subscribe channels are secondary
-        // and intentionally not consulted.
-        match (self.sender.upgrade(), self.terminate_sender.upgrade()) {
-            (Some(sender), Some(terminate_sender)) => {
-                !sender.is_closed() && !terminate_sender.is_closed()
-            }
-            _ => false,
-        }
+        self.inner.upgrade().is_some_and(|inner| inner.is_alive())
     }
 
     /// Returns a snapshot of all metrics for this actor.
@@ -2501,28 +2760,239 @@ impl<T: Actor> Clone for ActorWeak<T> {
     fn clone(&self) -> Self {
         ActorWeak {
             id: self.id,
-            sender: self.sender.clone(),
-            priority_sender: self.priority_sender.clone(),
-            terminate_sender: self.terminate_sender.clone(),
-            idle_subscribe_sender: self.idle_subscribe_sender.clone(),
+            inner: Weak::clone(&self.inner),
             #[cfg(feature = "metrics")]
             metrics: self.metrics.clone(),
+            _actor: PhantomData,
         }
     }
 }
+
+/// `ActorRef<T>` and `ActorWeak<T>` are invariant in `T` (see the `_actor`
+/// field of [`ActorRef`]). Doctests only: each block compiles if the marker of
+/// the type it names becomes covariant, and is otherwise rejected with E0308.
+///
+/// ```compile_fail,E0308
+/// use rsactor::{Actor, ActorRef};
+/// #[derive(Actor)]
+/// struct H<F: Send + 'static>(F);
+/// fn coerce(r: ActorRef<H<for<'a> fn(&'a str)>>) -> ActorRef<H<fn(&'static str)>> { r }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0308
+/// use rsactor::{Actor, ActorWeak};
+/// #[derive(Actor)]
+/// struct H<F: Send + 'static>(F);
+/// fn coerce(w: ActorWeak<H<for<'a> fn(&'a str)>>) -> ActorWeak<H<fn(&'static str)>> { w }
+/// # fn main() {}
+/// ```
+#[cfg(doctest)]
+struct ReferenceVarianceDoctests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dead_letter::dead_letter_count;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
-    // One test, so the three cases do not race each other on the
-    // process-global dead-letter counter. No other unit test in this crate
-    // records dead letters.
+    /// `Send`, but neither `Sync` nor `RefUnwindSafe`.
+    struct NotSync(#[allow(dead_code)] std::cell::Cell<u8>);
+
+    impl Actor for NotSync {
+        type Args = ();
+        type Error = std::convert::Infallible;
+        type IdleEvent = ();
+
+        async fn on_start(_: (), _: &ActorRef<Self>) -> std::result::Result<Self, Self::Error> {
+            Ok(NotSync(std::cell::Cell::new(0)))
+        }
+    }
+
+    impl Message<()> for NotSync {
+        type Reply = ();
+
+        async fn handle(&mut self, _: (), _: &ActorRef<Self>) {}
+    }
+
+    // The reference types name the actor type only in a `PhantomData`. These
+    // are the auto traits they had while the channel senders were their own
+    // fields; an actor type that lacks some of them must not take them away.
+    // `ActorRef` being one pointer is what keeps a clone to a single
+    // reference-count increment.
+    #[test]
+    fn references_keep_auto_traits_and_actor_ref_is_one_pointer() {
+        fn assert_auto_traits<
+            R: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+        >() {
+        }
+        assert_auto_traits::<ActorRef<NotSync>>();
+        assert_auto_traits::<ActorWeak<NotSync>>();
+        assert_eq!(
+            std::mem::size_of::<ActorRef<NotSync>>(),
+            std::mem::size_of::<usize>()
+        );
+    }
+
+    // When an `ask_priority` times out, or finds the channel closed while it waits
+    // for the slot, the actor may be asking the caller already. So the wait-for edge
+    // must be gone before the dead letter is recorded, because the subscriber can
+    // take long.
+    #[cfg(feature = "deadlock-detection")]
+    #[test]
+    fn failed_ask_priority_records_its_dead_letter_without_an_edge() {
+        use futures::FutureExt;
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        /// On every event, lets `callee` ask `caller`.
+        struct AskBack {
+            caller: Identity,
+            callee: Identity,
+            asked: Arc<AtomicBool>,
+        }
+
+        impl<S: tracing::Subscriber> Layer<S> for AskBack {
+            fn on_event(&self, _: &tracing::Event<'_>, _: Context<'_, S>) {
+                crate::CURRENT_ACTOR.sync_scope(self.callee, || {
+                    drop(crate::register_ask_edge(self.caller, "ask"));
+                });
+                self.asked.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let _counter = crate::dead_letter::lock_counter_for_test();
+        let runtime = build_temporary_runtime().unwrap();
+        let _context = runtime.enter();
+        // Ids that no other test in this process uses: the graph is global.
+        let caller = Identity::new(u64::MAX, "Caller");
+        let callee = Identity::new(u64::MAX - 1, "Callee");
+        let (mailbox, mut receivers) = crate::mailbox::channels(1, Some(1), None);
+        let (terminate_tx, _terminate_rx) = mpsc::channel(1);
+        let actor_ref = ActorRef::<NotSync>::new(
+            callee,
+            mailbox,
+            terminate_tx,
+            #[cfg(feature = "metrics")]
+            Arc::new(MetricsCollector::new()),
+        );
+
+        let asked = Arc::new(AtomicBool::new(false));
+        let subscriber = tracing_subscriber::registry().with(AskBack {
+            caller,
+            callee,
+            asked: asked.clone(),
+        });
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        // The first one times out waiting for the reply; its message stays in the
+        // slot, so the second one times out waiting for that.
+        for _ in 0..2 {
+            let now = Timer::CallingThread(Some(Instant::now()));
+            let ask = actor_ref.ask_priority_inner((), Duration::ZERO, Operation::AskPriority, now);
+            let result = crate::CURRENT_ACTOR.scope(caller, ask).now_or_never();
+            assert!(
+                matches!(result, Some(Err(Error::Timeout { .. }))),
+                "{result:?}"
+            );
+            assert!(
+                asked.swap(false, Ordering::SeqCst),
+                "no dead letter was recorded"
+            );
+        }
+
+        let limit = Duration::from_secs(10);
+        let ask = crate::CURRENT_ACTOR.scope(caller, actor_ref.ask_priority((), limit));
+        let mut ask = std::pin::pin!(ask);
+        assert!(ask.as_mut().now_or_never().is_none(), "the slot is taken");
+        receivers.priority.as_mut().unwrap().close();
+        let result = ask.now_or_never();
+        assert!(
+            matches!(result, Some(Err(Error::Send { .. }))),
+            "{result:?}"
+        );
+        assert!(asked.load(Ordering::SeqCst), "no dead letter was recorded");
+    }
+
+    /// When dropped, lets `callee` ask `caller`.
+    #[cfg(feature = "deadlock-detection")]
+    struct AskBackOnDrop {
+        caller: Identity,
+        callee: Identity,
+        asked: Arc<AtomicBool>,
+    }
+
+    #[cfg(feature = "deadlock-detection")]
+    impl Drop for AskBackOnDrop {
+        fn drop(&mut self) {
+            crate::CURRENT_ACTOR.sync_scope(self.callee, || {
+                drop(crate::register_ask_edge(self.caller, "ask"));
+            });
+            self.asked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "deadlock-detection")]
+    impl Message<AskBackOnDrop> for NotSync {
+        type Reply = ();
+
+        async fn handle(&mut self, _: AskBackOnDrop, _: &ActorRef<Self>) {}
+    }
+
+    // An `ask` that ends while it waits for room in the queue drops its message
+    // itself. The `Drop` can take long as well, so the edge must be gone by then.
+    #[cfg(feature = "deadlock-detection")]
+    #[test]
+    fn unsent_ask_drops_its_message_without_an_edge() {
+        use futures::FutureExt;
+
+        let _counter = crate::dead_letter::lock_counter_for_test();
+        // Ids that no other test in this process uses: the graph is global.
+        let caller = Identity::new(u64::MAX - 2, "Caller");
+        let callee = Identity::new(u64::MAX - 3, "Callee");
+        let (mailbox, _receivers) = crate::mailbox::channels(1, Some(1), None);
+        let (terminate_tx, _terminate_rx) = mpsc::channel(1);
+        let actor_ref = ActorRef::<NotSync>::new(
+            callee,
+            mailbox,
+            terminate_tx,
+            #[cfg(feature = "metrics")]
+            Arc::new(MetricsCollector::new()),
+        );
+        let limit = Duration::ZERO;
+        actor_ref.blocking_tell((), None).unwrap();
+        actor_ref.blocking_tell_priority((), limit).unwrap();
+
+        let asked = Arc::new(AtomicBool::new(false));
+        let msg = || AskBackOnDrop {
+            caller,
+            callee,
+            asked: asked.clone(),
+        };
+        let now = Timer::CallingThread(Some(Instant::now()));
+        let ask = actor_ref.ask_timeout_inner(msg(), limit, Operation::Ask, now);
+        let ask_priority = actor_ref.ask_priority_inner(msg(), limit, Operation::AskPriority, now);
+        // The last one does not end by itself; `now_or_never` drops it.
+        for (ask, times_out) in [
+            (ask.boxed(), true),
+            (ask_priority.boxed(), true),
+            (actor_ref.ask(msg()).boxed(), false),
+        ] {
+            let result = crate::CURRENT_ACTOR.scope(caller, ask).now_or_never();
+            match result {
+                Some(Err(Error::Timeout { .. })) if times_out => {}
+                None if !times_out => {}
+                other => panic!("times out: {times_out}, got {other:?}"),
+            }
+            assert!(
+                asked.swap(false, Ordering::SeqCst),
+                "the message was not dropped"
+            );
+        }
+    }
+
     #[test]
     fn blocking_slow_path_records_unstarted_message_as_dead_letter() {
+        let _counter = crate::dead_letter::lock_counter_for_test();
         let identity = Identity::new(1, "TestActor");
         let message_fut = |polled: Arc<AtomicBool>| async move {
             polled.store(true, Ordering::SeqCst);
