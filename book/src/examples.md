@@ -5,16 +5,16 @@ This section provides practical examples demonstrating various features and patt
 ## Available Examples
 
 ### Core Patterns
-- **[Basic Usage](examples/basic.md)** — Simple counter actor with tell and ask
-- **[Async Worker](examples/async_worker.md)** — Actor performing periodic async work
-- **[Blocking Task](examples/blocking_task.md)** — CPU-intensive work in blocking contexts
+- **[Basic Usage](examples/basic.md)** — Counter actor with ask, idle events and a graceful stop
+- **[Async Worker](examples/async_worker.md)** — One actor hands tasks to a worker actor, which runs them in spawned tasks and sends the results back
+- **[Blocking Task](examples/blocking_task.md)** — Actor that owns a `spawn_blocking` task and exchanges messages with it
 - **[Actor with Timeout](examples/actor_with_timeout.md)** — Timeout handling in actor communication
 
 ### Advanced Patterns
-- **[Kill Demo](examples/kill_demo.md)** — Graceful stop vs immediate kill, ActorResult inspection
+- **[Kill Demo](examples/kill_demo.md)** — `kill()` and the `ActorResult` it leaves behind
 - **[Ask Join](examples/ask_join.md)** — ask_join pattern with JoinHandle
 - **[Handler Demo](examples/handler_demo.md)** — Handler traits for type-erased heterogeneous collections
-- **[Weak References](examples/weak_references.md)** — ActorWeak for breaking circular references
+- **[Weak References](examples/weak_references.md)** — `ActorWeak`: downgrade, upgrade, and an actor that stops when its last `ActorRef` is dropped
 - **[Metrics](examples/metrics.md)** — Per-actor performance metrics
 - **[Tracing](examples/tracing.md)** — Structured tracing and observability
 
