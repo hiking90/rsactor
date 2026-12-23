@@ -14,6 +14,7 @@ const INCLUDE: &str = "{{#include";
 pub struct Scan {
     pub doctests: Vec<Doctest>,
     pub includes: Vec<Include>,
+    pub requirements: Vec<Requirement>,
     pub violations: Vec<Violation>,
 }
 
@@ -35,6 +36,15 @@ pub struct Include {
     pub path: String,
     /// `None` for a whole file or a line range.
     pub anchor: Option<String>,
+}
+
+/// The version that a `toml` block asks of `rsactor`. Whether it is the
+/// version of the workspace is for the caller to check.
+#[derive(Debug, PartialEq)]
+pub struct Requirement {
+    pub line: usize,
+    /// As written between the quotes, `0.18` for `rsactor = "0.18"`.
+    pub version: String,
 }
 
 /// A broken rule.
@@ -161,6 +171,17 @@ fn check_block(fence: &Fence, context: &Context, in_book: bool, out: &mut Scan) 
         );
         return;
     };
+    if *language == "toml" {
+        for (index, text) in fence.body.lines().enumerate() {
+            if let Some(version) = rsactor_requirement(text) {
+                out.requirements.push(Requirement {
+                    line: line + 1 + index,
+                    version: version.to_string(),
+                });
+            }
+        }
+        return;
+    }
     if *language != "rust" {
         return;
     }
@@ -286,6 +307,32 @@ pub fn module_name(label: &str, line: usize) -> String {
     format!("{stem}__L{line}")
 }
 
+/// The version in a manifest line `rsactor = "…"` or
+/// `rsactor = { version = "…", … }`, commented out or not. `None` for any
+/// other line, and for a dependency without a version (`path`, `workspace`).
+fn rsactor_requirement(line: &str) -> Option<&str> {
+    let line = line.trim_start().trim_start_matches('#').trim_start();
+    let value = line.strip_prefix("rsactor")?.trim_start();
+    let value = value.strip_prefix('=')?.trim_start();
+    let quoted = if value.starts_with('"') {
+        value
+    } else {
+        let after = &value[value.find("version")? + "version".len()..];
+        after.trim_start().strip_prefix('=')?.trim_start()
+    };
+    let rest = quoted.strip_prefix('"')?;
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Whether `line` holds nothing but the attribute `#[test]` or
+/// `#[tokio::test]`, the second with or without arguments.
+fn is_test_attribute(line: &str) -> bool {
+    let line = line.trim();
+    line == "#[test]"
+        || line == "#[tokio::test]"
+        || (line.starts_with("#[tokio::test(") && line.ends_with(")]"))
+}
+
 fn is_single_include(body: &str) -> bool {
     let body = body.trim();
     body.starts_with(INCLUDE) && body.ends_with("}}") && body.matches("{{").count() == 1
@@ -353,8 +400,13 @@ fn parse_comment(html: &str) -> Result<Comment, String> {
     Ok(Comment::Context(context))
 }
 
-/// The block as rustdoc reads it: the body unchanged, with the context around
-/// it as hidden lines.
+/// The block as rustdoc reads it: the body with the context around it as
+/// hidden lines.
+///
+/// The body is unchanged but for its test attributes, which become comments.
+/// A doctest is not built as a test, so rustc would remove a `#[test]`
+/// function before checking a line of it; without the attribute the function
+/// is compiled like any other, and is not called.
 fn doctest(info: &str, body: &str, context: &Context) -> String {
     // Longer than any run of backticks that starts a line of the body.
     let longest = body
@@ -366,7 +418,12 @@ fn doctest(info: &str, body: &str, context: &Context) -> String {
 
     let mut doc = format!("{fence}{info}\n");
     hide(&mut doc, &context.before);
-    doc.push_str(body);
+    for line in body.split_inclusive('\n') {
+        if is_test_attribute(line) {
+            doc.push_str("// ");
+        }
+        doc.push_str(line);
+    }
     if !body.is_empty() && !body.ends_with('\n') {
         doc.push('\n');
     }
@@ -748,6 +805,78 @@ let c = d;
         let scan = scan("- item\n\n  ```rust\n  let a = 1;\n  ```\n", false);
         assert_eq!(scan.doctests[0].line, 3);
         assert_eq!(scan.doctests[0].doc, "```rust\nlet a = 1;\n```\n");
+    }
+
+    #[test]
+    fn test_attributes_become_comments_so_that_the_function_is_compiled() {
+        let text = "\
+```rust
+#[tokio::test]
+async fn a() {}
+
+mod tests {
+    #[test]
+    fn b() {}
+
+    #[tokio::test(flavor = \"multi_thread\")]
+    async fn c() {}
+}
+```
+";
+        let scan = scan(text, false);
+        assert!(scan.violations.is_empty(), "{:?}", scan.violations);
+        assert_eq!(
+            scan.doctests[0].doc,
+            "\
+```rust
+// #[tokio::test]
+async fn a() {}
+
+mod tests {
+//     #[test]
+    fn b() {}
+
+//     #[tokio::test(flavor = \"multi_thread\")]
+    async fn c() {}
+}
+```
+"
+        );
+    }
+
+    #[test]
+    fn other_attributes_and_lines_that_mention_a_test_attribute_are_kept() {
+        let body = "#[derive(Debug)]\nstruct A; // not #[test]\n#[cfg(test)]\nmod t {}\n";
+        let scan = scan(&format!("```rust\n{body}```\n"), false);
+        assert_eq!(scan.doctests[0].doc, format!("```rust\n{body}```\n"));
+    }
+
+    #[test]
+    fn the_versions_of_rsactor_are_collected_from_toml_blocks() {
+        let text = "\
+```toml
+[dependencies]
+rsactor = \"0.18\"  # the latest
+# rsactor = { version = \"0.17\", features = [\"tracing\"] }
+rsactor = { features = [\"metrics\"], version = \"0.16.1\" }
+rsactor = { path = \"..\" }
+rsactor.workspace = true
+rsactor-derive = \"0.12\"
+tokio = { version = \"1\" }
+```
+
+```text
+rsactor = \"0.1\"
+```
+";
+        let scan = scan(text, false);
+        assert!(scan.violations.is_empty(), "{:?}", scan.violations);
+        let found: Vec<(usize, &str)> = scan
+            .requirements
+            .iter()
+            .map(|r| (r.line, r.version.as_str()))
+            .collect();
+        assert_eq!(found, [(3, "0.18"), (4, "0.17"), (5, "0.16.1")]);
     }
 
     #[test]
