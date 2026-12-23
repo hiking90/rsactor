@@ -217,6 +217,12 @@ groups separately. This release needs Rust 1.85.
 - **The `tokio` requirement is `1.22`** (was `1`). 0.17.x also needs that version,
   but a lockfile with an older one satisfied the requirement and then failed to
   compile.
+- **The `tracing` requirement is `0.1.36`** (was `0.1`). 0.17.x also needs that
+  version, but a lockfile with an older one satisfied the requirement and then
+  failed to compile.
+- **The `futures` requirement is `0.3.31`** (was `0.3`), the oldest release a
+  newly resolved build can select: every earlier `futures-util` release is
+  yanked.
 - **`rsactor-derive` depends on `syn` 3** (was 2). The current releases of
   `tokio-macros`, `futures-macro` and `tracing-attributes` use `syn` 3 too, so a
   newly resolved build no longer compiles `syn` 2 for rsActor. For the syntax
