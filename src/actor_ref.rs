@@ -21,15 +21,16 @@ use tracing::{debug, info, warn};
 /// returns a `Handle` to it. Otherwise (no runtime, or current_thread runtime)
 /// returns `None`.
 ///
-/// The blocking_* APIs use this to take a fast path: instead of
-/// spawning a new OS thread, they wait on the calling thread inside
-/// `block_in_place` (see [`block_on_current_runtime`] and
-/// [`block_on_with_deadline`]).
+/// The blocking_* APIs use this to decide whether their wait on the calling
+/// thread has to be wrapped in `block_in_place` (see
+/// [`block_on_current_runtime`] and [`block_on_with_deadline`]).
 /// `block_in_place` requires a multi-thread runtime, so current_thread is
-/// excluded here and falls back to the original "new thread + new runtime"
-/// path. The comparison deliberately allows *only* `MultiThread`: should tokio
-/// ever add another flavor to the `#[non_exhaustive]` enum, the safe failure
-/// mode is the slow path, not a `block_in_place` panic.
+/// excluded here. The comparison deliberately allows *only* `MultiThread`:
+/// should tokio ever add another flavor to the `#[non_exhaustive]` enum, it is
+/// treated like `current_thread` — the call waits where tokio lets the thread
+/// block and panics where it does not (see
+/// [`assert_current_thread_can_block`]) — instead of hitting a
+/// `block_in_place` panic.
 #[inline]
 fn current_multi_thread_handle() -> Option<Handle> {
     let handle = Handle::try_current().ok()?;
@@ -79,19 +80,29 @@ impl Timer {
     }
 }
 
-/// Fast-path helper for a `blocking_*` call with a deadline: runs the send to
-/// completion on the calling thread, inside `block_in_place`. `send` has to bound
-/// every wait in it with the [`Timer`] it is given.
+/// Runs the send of a `blocking_*` call that has a deadline to completion on the
+/// calling thread. `send` has to bound every wait in it with the [`Timer`] it is
+/// given.
+///
+/// In the context of a multi-thread runtime the wait is wrapped in
+/// `block_in_place`, which is what lets a worker block. Any other thread waits
+/// as it is, after [`assert_current_thread_can_block`] has refused the threads
+/// that must not block. `send` is not called for those, so the panic is raised
+/// before the message can be queued.
 ///
 /// The deadline cannot be left to the caller's runtime. `block_in_place` passes
 /// the worker's other tasks on to a thread of the blocking pool, and with
 /// `max_blocking_threads` threads already blocked there is none to take them.
 /// Once that has happened to every worker, the runtime stands still together with
-/// its time driver, and no deadline kept there passes.
+/// its time driver, and no deadline kept there passes. A thread without a
+/// runtime has no time driver to begin with.
 ///
-/// Nor is the send polled in a runtime made for the call: a message that is not
-/// delivered is dropped here, and a task its `Drop` spawns has to reach the
-/// caller's runtime.
+/// Nor is the send polled on a thread or in a runtime made for the call. A
+/// message that is not admitted is dropped here, so a task its `Drop` spawns
+/// reaches the caller's runtime, and the dead letter is recorded where the
+/// caller's span and scoped subscriber apply. With `deadlock-detection`, the
+/// task-local identity of a calling actor is visible to the send as well, and a
+/// cycle panics on this thread.
 fn block_on_with_deadline<F: Future>(
     timeout: Duration,
     send: impl FnOnce(Timer) -> F,
@@ -105,7 +116,7 @@ fn block_on_with_deadline<F: Future>(
         }
     }
 
-    tokio::task::block_in_place(|| {
+    let wait = || {
         let (wake_up, woken) = std::sync::mpsc::sync_channel(1);
         let waker = Waker::from(Arc::new(WakeUp(wake_up)));
         let mut cx = Context::from_waker(&waker);
@@ -126,51 +137,28 @@ fn block_on_with_deadline<F: Future>(
                 None => woken.recv().ok(),
             };
         }
-    })
-}
-
-/// Builds the runtime on which a single `blocking_*` call waits.
-fn build_temporary_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-}
-
-/// Records the message of a `blocking_*` call that had no thread or no runtime to
-/// wait on as a
-/// [`RuntimeUnavailable`](crate::dead_letter::DeadLetterReason::RuntimeUnavailable)
-/// dead letter, and returns the error for the caller.
-fn blocking_call_not_started(
-    identity: Identity,
-    operation: Operation,
-    message_type: &'static str,
-    details: &str,
-    source: std::io::Error,
-) -> Error {
-    crate::dead_letter::record_erased(
-        identity,
-        crate::dead_letter::DeadLetterReason::RuntimeUnavailable,
-        operation,
-        message_type,
-    );
-    Error::Runtime {
-        identity,
-        details: details.to_string(),
-        source: Some(Arc::new(source)),
+    };
+    if current_multi_thread_handle().is_some() {
+        tokio::task::block_in_place(wait)
+    } else {
+        assert_current_thread_can_block();
+        wait()
     }
 }
 
-/// Guard for every `blocking_*` slow path: panics — via Tokio's own internal
-/// "can this thread block?" assertion — when the calling thread is currently
-/// driving async tasks (a `current_thread` runtime worker, or any thread
-/// inside `Handle::block_on`/`Runtime::block_on`).
+/// Guard for a `blocking_*` wait with a deadline outside a multi-thread
+/// runtime: panics — via Tokio's own internal "can this thread block?"
+/// assertion — when the calling thread is currently driving async tasks (a
+/// `current_thread` runtime worker, or any thread inside
+/// `Handle::block_on`/`Runtime::block_on`).
 ///
-/// Parking such a thread (e.g. in `join()` on a dedicated blocking thread)
-/// freezes its runtime: every task on it — including the target actor's
-/// message loop — stops being polled, so the wait can never be satisfied and
-/// even `kill()` cannot intervene. Tokio's loud panic
-/// ("Cannot block the current thread from within a runtime") is strictly
-/// better than that silent, unrecoverable hang.
+/// Parking such a thread freezes its runtime: every task on it stops being
+/// polled. If the target actor runs there, the wait cannot be satisfied and
+/// lasts until its deadline, and `kill()` cannot intervene before that. Tokio's
+/// loud panic ("Cannot block the current thread from within a runtime") is
+/// strictly better than that silent stall. A wait without a deadline needs no
+/// guard of its own: it uses tokio's `blocking_send` and `blocking_recv`, which
+/// make the same assertion.
 ///
 /// Threads that are allowed to block — no runtime at all, or a
 /// `spawn_blocking` pool thread of any runtime — pass through untouched.
@@ -182,134 +170,6 @@ fn assert_current_thread_can_block() {
         let (tx, _rx) = mpsc::channel::<()>(1);
         let _ = tx.blocking_send(());
     }
-}
-
-/// Slow-path helper shared by `blocking_*` APIs: spawns a dedicated thread,
-/// builds a single-thread Tokio runtime on it, and runs `fut` to completion.
-///
-/// Used only when the caller is *not* inside a multi-thread runtime (i.e. when
-/// the fast `block_in_place` path is unavailable). Centralizes the
-/// thread/runtime/join boilerplate so all slow paths report errors identically:
-/// a failure to spawn the thread or to build the temporary runtime becomes
-/// `Error::Runtime` carrying the underlying [`std::io::Error`] as its
-/// [`source`](std::error::Error::source). In both cases `fut` is dropped
-/// unpolled, so the message never reached the mailbox; that loss is recorded
-/// as a [`RuntimeUnavailable`](crate::dead_letter::DeadLetterReason::RuntimeUnavailable)
-/// dead letter under `operation` and `message_type`. A worker-thread panic is
-/// not recorded: `fut` has been polled by then, so the message may already
-/// have been admitted.
-///
-/// With `deadlock-detection` enabled, the calling actor's task-local identity
-/// is captured here and re-established inside the new runtime. Most calls made
-/// by a handler or lifecycle hook panic in the blockability guard below, but not
-/// one made in `block_in_place` with a `current_thread` runtime entered
-/// (`Runtime::enter`). A deadlock panic raised on the dedicated thread is
-/// resumed on the caller's thread (preserving the documented panic-on-detection
-/// contract); any other worker-thread panic is reported as `Error::Runtime` with
-/// `panic_msg` and the panic payload in its details.
-fn run_blocking_with_runtime<F, R>(
-    identity: Identity,
-    operation: Operation,
-    message_type: &'static str,
-    panic_msg: &'static str,
-    fut: F,
-) -> Result<R>
-where
-    F: std::future::Future<Output = Result<R>> + Send + 'static,
-    R: Send + 'static,
-{
-    run_blocking_on(
-        identity,
-        operation,
-        message_type,
-        panic_msg,
-        fut,
-        |body| {
-            std::thread::Builder::new()
-                .name("rsactor-blocking".to_string())
-                .spawn(body)
-        },
-        build_temporary_runtime,
-    )
-}
-
-/// The body of [`run_blocking_with_runtime`] with thread spawning and runtime
-/// building passed in, so tests can make either step fail.
-fn run_blocking_on<F, R, S, B>(
-    identity: Identity,
-    operation: Operation,
-    message_type: &'static str,
-    panic_msg: &'static str,
-    fut: F,
-    spawn: S,
-    build: B,
-) -> Result<R>
-where
-    F: std::future::Future<Output = Result<R>> + Send + 'static,
-    R: Send + 'static,
-    S: FnOnce(
-        Box<dyn FnOnce() -> Result<R> + Send + 'static>,
-    ) -> std::io::Result<std::thread::JoinHandle<Result<R>>>,
-    B: FnOnce() -> std::io::Result<tokio::runtime::Runtime> + Send + 'static,
-{
-    // `join.join()` below parks the calling thread; refuse loudly if that
-    // thread is currently driving a runtime (see the guard's docs).
-    assert_current_thread_can_block();
-
-    // Capture the current actor (if any) *before* hopping threads — tokio
-    // task-locals do not propagate to new threads or runtimes.
-    #[cfg(feature = "deadlock-detection")]
-    let caller = crate::CURRENT_ACTOR.try_with(|id| *id).ok();
-    // Nor does the current span. The thread enters it before it builds the
-    // runtime, so that a failure to do so is recorded in it as well.
-    let span = tracing::Span::current();
-
-    let join = spawn(Box::new(move || -> Result<R> {
-        let _entered = span.enter();
-        let runtime = build().map_err(|e| {
-            let details = "Failed to build blocking runtime";
-            blocking_call_not_started(identity, operation, message_type, details, e)
-        })?;
-        #[cfg(feature = "deadlock-detection")]
-        {
-            match caller {
-                Some(id) => runtime.block_on(crate::CURRENT_ACTOR.scope(id, fut)),
-                None => runtime.block_on(fut),
-            }
-        }
-        #[cfg(not(feature = "deadlock-detection"))]
-        {
-            runtime.block_on(fut)
-        }
-    }))
-    .map_err(|e| {
-        let details = "Failed to spawn blocking thread";
-        blocking_call_not_started(identity, operation, message_type, details, e)
-    })?;
-
-    join.join().unwrap_or_else(|payload| {
-        // Borrowed from `payload`: the only move of `payload` below is the
-        // diverging `resume_unwind`, so no copy of the text is needed.
-        let panic_text: Option<&str> = payload
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-        // Deadlock detection promises an *immediate panic* on an ask cycle;
-        // swallowing it into Error::Runtime would silently downgrade that
-        // contract on the slow path.
-        #[cfg(feature = "deadlock-detection")]
-        if panic_text.is_some_and(|m| m.starts_with(crate::DEADLOCK_PANIC_PREFIX)) {
-            std::panic::resume_unwind(payload);
-        }
-        Err(Error::Runtime {
-            identity,
-            details: match panic_text {
-                Some(text) => format!("{panic_msg}: {text}"),
-                None => panic_msg.to_string(),
-            },
-            source: None,
-        })
-    })
 }
 
 #[cfg(feature = "metrics")]
@@ -1476,8 +1336,7 @@ impl<T: Actor> ActorRef<T> {
     /// # Execution paths
     ///
     /// - **Priority slot empty (every context)**: a lock-free `try_send`
-    ///   admits the message immediately — no blocking, no thread spawn, no
-    ///   `block_in_place`.
+    ///   admits the message immediately — no blocking, no `block_in_place`.
     /// - **Priority slot full, any thread in the context of a multi-thread
     ///   Tokio runtime** (a worker, including `async fn`, a `block_on` driver,
     ///   or a `spawn_blocking` thread): awaits admission on this thread, inside
@@ -1485,8 +1344,8 @@ impl<T: Actor> ActorRef<T> {
     ///   which therefore does not depend on the caller's runtime.
     /// - **Priority slot full, any other context that may block** (no
     ///   runtime, or a `spawn_blocking` thread of a `current_thread`
-    ///   runtime): spawns a short-lived dedicated thread with a temporary
-    ///   single-thread runtime to await admission with the timeout. Contexts
+    ///   runtime): awaits admission on this thread as well, without
+    ///   `block_in_place`, and keeps the deadline in the same way. Contexts
     ///   that may *not* block panic instead — see [§ Panics](#panics).
     ///
     /// # Worker-pool caveat
@@ -1499,9 +1358,10 @@ impl<T: Actor> ActorRef<T> {
     /// # Panics
     ///
     /// The conditions below require a full priority slot — the `try_send`
-    /// hot path never blocks and does not panic by itself. A panic in the `Drop`
-    /// of a message discarded on that path propagates to the caller. The async
-    /// counterpart is [`tell_priority`](Self::tell_priority).
+    /// hot path never blocks and does not panic by itself. A message that is not
+    /// admitted is dropped on the calling thread, and a panic in its `Drop`
+    /// propagates to the caller. The async counterpart is
+    /// [`tell_priority`](Self::tell_priority).
     ///
     #[doc = include_str!("doc/blocking_panics.md")]
     ///
@@ -1557,16 +1417,10 @@ impl<T: Actor> ActorRef<T> {
             Err(mpsc::error::TrySendError::Full(env)) => env,
         };
 
-        // Priority slot occupied: await admission with the timeout.
+        // Priority slot occupied: await admission on this thread, with the
+        // timeout.
         let identity = self.identity();
-        let inner = Arc::clone(&self.inner);
-        let admit = move |timer: Timer| async move {
-            // Looked up again because `priority` borrows from `self`, and this
-            // future may have to move to another thread.
-            let priority = inner
-                .mailbox
-                .priority()
-                .expect("an actor's priority channel is fixed at spawn");
+        block_on_with_deadline(timeout, |timer| async move {
             match timer.timeout(timeout, priority.send(envelope)).await {
                 Ok(Ok(())) => {
                     debug!("Blocking priority tell message sent successfully");
@@ -1601,20 +1455,7 @@ impl<T: Actor> ActorRef<T> {
                     })
                 }
             }
-        };
-
-        // In a multi-thread runtime, wait on this thread; otherwise spawn a
-        // dedicated one.
-        match current_multi_thread_handle() {
-            Some(_) => block_on_with_deadline(timeout, admit),
-            None => run_blocking_with_runtime(
-                identity,
-                Operation::BlockingTellPriority,
-                std::any::type_name::<M>(),
-                "Priority blocking thread terminated unexpectedly",
-                admit(Timer::Runtime),
-            ),
-        }
+        })
     }
 
     /// Blocking equivalent of [`ask_priority`](Self::ask_priority). `timeout` is
@@ -1628,10 +1469,10 @@ impl<T: Actor> ActorRef<T> {
     ///   [`tokio::task::block_in_place`]. This thread also keeps the deadline,
     ///   which therefore does not depend on the caller's runtime.
     /// - **Any other context that may block** (no runtime, or a
-    ///   `spawn_blocking` thread of a `current_thread` runtime): spawns a
-    ///   short-lived dedicated thread with a temporary single-thread runtime
-    ///   to await the reply with the timeout. Contexts that may *not* block
-    ///   panic instead — see [§ Panics](#panics).
+    ///   `spawn_blocking` thread of a `current_thread` runtime): awaits the
+    ///   reply on this thread as well, without `block_in_place`, and keeps the
+    ///   deadline in the same way. Contexts that may *not* block panic
+    ///   instead — see [§ Panics](#panics).
     ///
     /// # Worker-pool caveat
     ///
@@ -1653,6 +1494,8 @@ impl<T: Actor> ActorRef<T> {
     ///   immediately instead of stalling for `timeout`
     ///   (see the deadlock warning below). If the channel is already closed, the
     ///   call returns [`Error::Send`] instead.
+    /// - A message that is not admitted is dropped on the calling thread, and a
+    ///   panic in its `Drop` propagates to the caller.
     #[doc = include_str!("doc/blocking_panics.md")]
     ///
     /// # Deadlock warning
@@ -1680,30 +1523,9 @@ impl<T: Actor> ActorRef<T> {
             });
         }
 
-        // Fast path: caller is inside a multi-thread runtime. Wait on this thread.
-        if current_multi_thread_handle().is_some() {
-            return block_on_with_deadline(timeout, |timer| {
-                self.ask_priority_inner(msg, timeout, Operation::BlockingAskPriority, timer)
-            });
-        }
-
-        let self_clone = self.clone();
-        run_blocking_with_runtime(
-            self.identity(),
-            Operation::BlockingAskPriority,
-            std::any::type_name::<M>(),
-            "Priority blocking thread terminated unexpectedly",
-            async move {
-                self_clone
-                    .ask_priority_inner(
-                        msg,
-                        timeout,
-                        Operation::BlockingAskPriority,
-                        Timer::Runtime,
-                    )
-                    .await
-            },
-        )
+        block_on_with_deadline(timeout, |timer| {
+            self.ask_priority_inner(msg, timeout, Operation::BlockingAskPriority, timer)
+        })
     }
 
     /// Sends an immediate termination signal to the actor.
@@ -1845,8 +1667,7 @@ impl<T: Actor> ActorRef<T> {
     /// # Execution paths
     ///
     /// - **Mailbox has room (every context)**: a lock-free `try_send` completes
-    ///   the call immediately — no blocking, no thread spawn, no
-    ///   `block_in_place`.
+    ///   the call immediately — no blocking, no `block_in_place`.
     /// - **Mailbox full, any thread in the context of a multi-thread Tokio
     ///   runtime** (a worker, including `async fn`, a `block_on` driver, or a
     ///   `spawn_blocking` thread): awaits admission on this thread, inside
@@ -1855,9 +1676,9 @@ impl<T: Actor> ActorRef<T> {
     ///   caller's runtime.
     /// - **Mailbox full, `timeout: Some(_)`, any other context that may
     ///   block** (no runtime, or a `spawn_blocking` thread of a
-    ///   `current_thread` runtime): spawns a short-lived dedicated thread with
-    ///   a temporary single-thread runtime to await admission with the
-    ///   timeout. Contexts that may *not* block panic instead — see
+    ///   `current_thread` runtime): awaits admission on this thread as well,
+    ///   without `block_in_place`, and keeps the deadline in the same way.
+    ///   Contexts that may *not* block panic instead — see
     ///   [§ Panics](#panics).
     /// - **Mailbox full, `timeout: None`, same blockable contexts**: uses
     ///   Tokio's `blocking_send` directly; blocks indefinitely until admitted.
@@ -1866,10 +1687,7 @@ impl<T: Actor> ActorRef<T> {
     ///
     /// With room in the mailbox the call is sub-microsecond. With a full mailbox
     /// it waits until the message is admitted; a multi-thread runtime's worker
-    /// also pays a few microseconds for `block_in_place`. Outside a multi-thread
-    /// runtime, `Some(timeout)` additionally incurs:
-    /// - **Thread creation**: ~50-200μs depending on the platform
-    /// - **Tokio runtime creation**: ~1-10μs for a single-threaded runtime
+    /// also pays a few microseconds for `block_in_place`.
     ///
     /// # Worker-pool caveat
     ///
@@ -1882,9 +1700,9 @@ impl<T: Actor> ActorRef<T> {
     /// # Panics
     ///
     /// The conditions below require a full mailbox — the `try_send` hot path
-    /// never blocks and does not panic by itself. A panic in the `Drop` of a
-    /// message discarded on that path propagates to the caller. The async
-    /// counterpart is [`tell`](Self::tell).
+    /// never blocks and does not panic by itself. A message that is not admitted
+    /// is dropped on the calling thread, and a panic in its `Drop` propagates to
+    /// the caller. The async counterpart is [`tell`](Self::tell).
     ///
     #[doc = include_str!("doc/blocking_panics.md")]
     ///
@@ -1962,9 +1780,8 @@ impl<T: Actor> ActorRef<T> {
         let identity = self.identity();
         match timeout {
             Some(timeout) => {
-                let inner = Arc::clone(&self.inner);
-                let admit = move |timer: Timer| async move {
-                    let mailbox = inner.mailbox.regular();
+                let mailbox = self.inner.mailbox.regular();
+                block_on_with_deadline(timeout, |timer| async move {
                     match timer.timeout(timeout, mailbox.send(envelope)).await {
                         Ok(Ok(())) => {
                             debug!("Blocking tell message sent successfully");
@@ -1999,19 +1816,7 @@ impl<T: Actor> ActorRef<T> {
                             })
                         }
                     }
-                };
-                // In a multi-thread runtime, wait on this thread; otherwise
-                // spawn a dedicated one.
-                match current_multi_thread_handle() {
-                    Some(_) => block_on_with_deadline(timeout, admit),
-                    None => run_blocking_with_runtime(
-                        identity,
-                        Operation::BlockingTell,
-                        std::any::type_name::<M>(),
-                        "Timeout thread terminated unexpectedly",
-                        admit(Timer::Runtime),
-                    ),
-                }
+                })
             }
             None => {
                 if let Some(handle) = current_multi_thread_handle() {
@@ -2080,26 +1885,18 @@ impl<T: Actor> ActorRef<T> {
     ///   caller's runtime.
     /// - **`timeout: Some(_)`, any other context that may block** (no
     ///   runtime, or a `spawn_blocking` thread of a `current_thread`
-    ///   runtime): spawns a short-lived dedicated thread with a temporary
-    ///   single-thread runtime to await the reply with the timeout. Contexts
+    ///   runtime): awaits the reply on this thread as well, without
+    ///   `block_in_place`, and keeps the deadline in the same way. Contexts
     ///   that may *not* block panic instead — see [§ Panics](#panics).
     /// - **`timeout: None`, same blockable contexts**: uses Tokio's
     ///   `blocking_send` and `blocking_recv` directly; blocks indefinitely
     ///   until the reply arrives.
     ///
-    /// The dedicated thread, which the other `blocking_*` methods use as well,
-    /// records dead letters and logs in the caller's current span. A subscriber
-    /// installed with [`with_default`](tracing::subscriber::with_default) does
-    /// not receive them.
-    ///
     /// # Performance Considerations
     ///
     /// Every path waits for mailbox admission and for the actor's reply; a
     /// multi-thread runtime's worker also pays a few microseconds for
-    /// `block_in_place`. Outside a multi-thread runtime, `Some(timeout)`
-    /// additionally incurs:
-    /// - **Thread creation**: ~50-200μs depending on the platform
-    /// - **Tokio runtime creation**: ~1-10μs for a single-threaded runtime
+    /// `block_in_place`.
     ///
     /// # Worker-pool caveat
     ///
@@ -2122,6 +1919,8 @@ impl<T: Actor> ActorRef<T> {
     ///   `ask` cycle that routes back into the calling actor and is tracked,
     ///   see [`ask`](Self::ask)) panics immediately instead of hanging
     ///   or stalling for `timeout` (see the deadlock warning below).
+    /// - A message that is not admitted is dropped on the calling thread, and a
+    ///   panic in its `Drop` propagates to the caller.
     #[doc = include_str!("doc/blocking_panics.md")]
     ///
     /// # Deadlock warning
@@ -2154,23 +1953,20 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        // Fast path: caller is inside a multi-thread runtime. Wait on this
-        // thread inside `block_in_place` instead of spawning a new one. Safe to
-        // call from async contexts on a multi-thread runtime.
-        if let Some(handle) = current_multi_thread_handle() {
-            return match timeout {
-                Some(t) => block_on_with_deadline(t, |timer| {
-                    self.ask_timeout_inner(msg, t, Operation::BlockingAsk, timer)
-                }),
-                None => {
+        match timeout {
+            // Waits on this thread in every context that may block.
+            Some(t) => block_on_with_deadline(t, |timer| {
+                self.ask_timeout_inner(msg, t, Operation::BlockingAsk, timer)
+            }),
+            // In a multi-thread runtime, `block_in_place` makes the wait safe
+            // to call from async contexts; elsewhere tokio's blocking calls
+            // wait.
+            None => match current_multi_thread_handle() {
+                Some(handle) => {
                     block_on_current_runtime(handle, self.ask_inner(msg, Operation::BlockingAsk))
                 }
-            };
-        }
-
-        match timeout {
-            Some(timeout_duration) => self.blocking_ask_with_timeout_impl(msg, timeout_duration),
-            None => self.blocking_ask_no_timeout(msg),
+                None => self.blocking_ask_no_timeout(msg),
+            },
         }
     }
 
@@ -2251,29 +2047,6 @@ impl<T: Actor> ActorRef<T> {
                 })
             }
         }
-    }
-
-    /// Internal implementation of blocking_ask with timeout using a separate thread and runtime.
-    fn blocking_ask_with_timeout_impl<M>(&self, msg: M, timeout: Duration) -> Result<T::Reply>
-    where
-        T: Message<M>,
-        M: Send + 'static,
-        T::Reply: Send + 'static,
-    {
-        let self_clone = self.clone();
-        let identity = self.identity();
-
-        run_blocking_with_runtime(
-            identity,
-            Operation::BlockingAsk,
-            std::any::type_name::<M>(),
-            "Timeout thread terminated unexpectedly",
-            async move {
-                self_clone
-                    .ask_timeout_inner(msg, timeout, Operation::BlockingAsk, Timer::Runtime)
-                    .await
-            },
-        )
     }
 
     /// Sends a message to an actor expecting a JoinHandle reply and awaits its completion.
@@ -2793,7 +2566,7 @@ struct ReferenceVarianceDoctests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dead_letter::dead_letter_count;
+    #[cfg(feature = "deadlock-detection")]
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// `Send`, but neither `Sync` nor `RefUnwindSafe`.
@@ -2861,7 +2634,10 @@ mod tests {
         }
 
         let _counter = crate::dead_letter::lock_counter_for_test();
-        let runtime = build_temporary_runtime().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let _context = runtime.enter();
         // Ids that no other test in this process uses: the graph is global.
         let caller = Identity::new(u64::MAX, "Caller");
@@ -2987,123 +2763,6 @@ mod tests {
                 asked.swap(false, Ordering::SeqCst),
                 "the message was not dropped"
             );
-        }
-    }
-
-    #[test]
-    fn blocking_slow_path_records_unstarted_message_as_dead_letter() {
-        let _counter = crate::dead_letter::lock_counter_for_test();
-        let identity = Identity::new(1, "TestActor");
-        let message_fut = |polled: Arc<AtomicBool>| async move {
-            polled.store(true, Ordering::SeqCst);
-            Ok(())
-        };
-        let real_build = || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-        };
-        let real_spawn = |body: Box<dyn FnOnce() -> Result<()> + Send + 'static>| {
-            std::thread::Builder::new().spawn(body)
-        };
-
-        // Thread spawn fails: the message is never polled and is recorded.
-        let polled = Arc::new(AtomicBool::new(false));
-        let before = dead_letter_count();
-        let err = run_blocking_on(
-            identity,
-            Operation::BlockingAsk,
-            "TestMsg",
-            "unused",
-            message_fut(polled.clone()),
-            |_body| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
-            real_build,
-        )
-        .unwrap_err();
-        assert!(matches!(err, Error::Runtime { .. }), "{err:?}");
-        assert!(!polled.load(Ordering::SeqCst));
-        assert_eq!(dead_letter_count() - before, 1);
-
-        // Runtime build fails on the spawned thread: same outcome.
-        let polled = Arc::new(AtomicBool::new(false));
-        let before = dead_letter_count();
-        let err = run_blocking_on(
-            identity,
-            Operation::BlockingTell,
-            "TestMsg",
-            "unused",
-            message_fut(polled.clone()),
-            real_spawn,
-            || Err(std::io::Error::other("injected build failure")),
-        )
-        .unwrap_err();
-        assert!(matches!(err, Error::Runtime { .. }), "{err:?}");
-        assert!(!polled.load(Ordering::SeqCst));
-        assert_eq!(dead_letter_count() - before, 1);
-
-        // Both steps succeed: the future runs and nothing is recorded.
-        let polled = Arc::new(AtomicBool::new(false));
-        let before = dead_letter_count();
-        run_blocking_on(
-            identity,
-            Operation::BlockingTell,
-            "TestMsg",
-            "unused",
-            message_fut(polled.clone()),
-            real_spawn,
-            real_build,
-        )
-        .unwrap();
-        assert!(polled.load(Ordering::SeqCst));
-        assert_eq!(dead_letter_count() - before, 0);
-    }
-
-    // A panic on the blocking thread becomes `Error::Runtime`, with the panic
-    // text appended when the payload is a `&str` or a `String`. Records no
-    // dead letter: the message was already polled when it panicked.
-    #[test]
-    fn blocking_slow_path_reports_panic_text_as_runtime_error() {
-        // `resume_unwind` keeps the payload's type exactly and skips the panic
-        // hook, so the test prints nothing.
-        async fn panic_with(payload: Box<dyn std::any::Any + Send>) -> Result<()> {
-            std::panic::resume_unwind(payload)
-        }
-
-        let identity = Identity::new(1, "TestActor");
-        let cases: [(Box<dyn std::any::Any + Send>, &str); 3] = [
-            (Box::new("static text"), "worker died: static text"),
-            (
-                Box::new(String::from("owned text")),
-                "worker died: owned text",
-            ),
-            (Box::new(42_u32), "worker died"),
-        ];
-        for (payload, expected) in cases {
-            let err = run_blocking_on(
-                identity,
-                Operation::BlockingAsk,
-                "TestMsg",
-                "worker died",
-                panic_with(payload),
-                |body: Box<dyn FnOnce() -> Result<()> + Send + 'static>| {
-                    std::thread::Builder::new().spawn(body)
-                },
-                || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_time()
-                        .build()
-                },
-            )
-            .unwrap_err();
-            match err {
-                Error::Runtime {
-                    details, source, ..
-                } => {
-                    assert_eq!(details, expected);
-                    assert!(source.is_none());
-                }
-                other => panic!("expected Error::Runtime, got {other:?}"),
-            }
         }
     }
 }

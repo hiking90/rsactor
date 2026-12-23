@@ -57,7 +57,7 @@ These methods on `ActorRef` are designed for use from any thread, including non-
 #### Timeout Behavior
 
 - **`timeout: None`**: Waits on the calling thread. Most efficient, but blocks indefinitely: `blocking_tell` while the mailbox is full, `blocking_ask` until the reply arrives.
-- **`timeout: Some(duration)`**: Bounds the wait. Outside a multi-thread runtime the call spawns a separate thread for it (~50-200us), unless it is a `blocking_tell` that finds room in the mailbox.
+- **`timeout: Some(duration)`**: Bounds the wait, which is also made on the calling thread. The deadline is kept by that thread and does not need a runtime.
 
 #### Thread Safety
 

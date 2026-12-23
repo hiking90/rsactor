@@ -104,6 +104,11 @@ groups separately. This release needs Rust 1.85.
   feature). It dropped one channel sender of a single `ActorRef`. All references
   to an actor now share one set of senders (see Changed), so the state that it
   produced no longer exists.
+- **`Error::Runtime` is removed.** In 0.17.x a `blocking_*` call with a timeout,
+  made outside a multi-thread runtime, waited on a thread and in a runtime of its
+  own. It returned this error when it could not create them, and when that thread
+  panicked. The call now waits on the calling thread (see Changed), so nothing
+  returns the error any more. Code that names the variant fails with E0599.
 
 ### Added
 
@@ -136,10 +141,6 @@ groups separately. This release needs Rust 1.85.
   caught, and the `JoinHandle` resolves to `Err(JoinError)` as before. A live
   actor also emits the record when a panicking thread drops its current-thread
   runtime, as a failing `#[tokio::test]` does.
-- **`DeadLetterReason::RuntimeUnavailable`** is recorded when a `blocking_*` call
-  outside a multi-thread runtime cannot start its thread or its temporary
-  runtime. The call returns `Error::Runtime`, as in 0.17.x, where the lost
-  message left no dead letter.
 - **`rsactor-graph`**, a command-line tool in this repository that draws the
   topology of an rsActor application from its source: the actor types, the
   messages they handle, and who holds, spawns and sends to whom, as JSON, DOT or
@@ -178,10 +179,24 @@ groups separately. This release needs Rust 1.85.
   only for those that implement `Debug` themselves. The output for `ActorWeak`
   prints `inner: (Weak)` in place of its channel fields, so it no longer shows
   whether the actor has a priority or an idle channel.
-- **Some message texts and one log target changed:**
-  - `Error::Runtime` reads "Blocking call to actor X failed: …" (was "Runtime
-    error in actor X: …"). The error comes from the thread or the runtime made
-    for the call; X is the actor that the call was addressed to.
+- **A `blocking_*` call with a timeout always waits on the calling thread.**
+  Outside a multi-thread runtime — on a thread without a runtime, or on a
+  `spawn_blocking` thread of a `current_thread` runtime — 0.17.x started a thread
+  and a temporary runtime for every such call that had to wait. The calling
+  thread now waits itself and keeps the deadline, as it does inside a multi-thread
+  runtime. For such a call:
+  - No thread named `rsactor-blocking` is started, and the call cannot fail
+    because the thread or the runtime could not be created (see `Error::Runtime`
+    in BREAKING CHANGES).
+  - A message that is not admitted is dropped on the calling thread. A panic in
+    its `Drop` reaches the caller as a panic (was `Err(Error::Runtime)`), as it
+    already did inside a multi-thread runtime and with `timeout: None`.
+  - On a thread without a runtime, a `Drop` that calls `tokio::spawn` therefore
+    panics, as it already did with `timeout: None`. In 0.17.x it found the
+    temporary runtime, where the task never ran (see Fixed).
+  - The dead letter and the logs of the call are recorded on the calling thread
+    (see Fixed).
+- **One message text and one log target changed:**
   - The `Error::Send` that `subscribe_idle` returns for a closed channel reads
     "Idle subscribe channel closed (actor has stopped or is stopping)" (was
     "(actor is no longer alive)"), because the channel closes before `on_stop`
@@ -285,11 +300,19 @@ groups separately. This release needs Rust 1.85.
   as it already did in those three methods. A message dropped because a timeout
   expired is not covered: a panic in its `Drop` still prevents the `Timeout` dead
   letter.
-- **Records of a `blocking_*` call that waited on a thread of its own were outside
-  the caller's `tracing` span.** A call with a timeout, made outside a
-  multi-thread runtime, waits on a dedicated thread. Its dead letter and its logs
-  now carry the span that was current at the call. A subscriber installed with
-  `tracing::subscriber::with_default` still does not receive them.
+- **A message that a `blocking_*` call with a timeout could not send was dropped
+  in a runtime made for the call**, if the call was made outside a multi-thread
+  runtime. A task that its `Drop` spawned never ran, and nothing reported that;
+  this included a caller on a `spawn_blocking` thread of a `current_thread`
+  runtime, whose own runtime should have run the task. The call also returned
+  only after blocking work started by the `Drop` (`spawn_blocking`) had finished,
+  whatever its timeout. The message is now dropped on the calling thread: the
+  task runs on the caller's runtime, and the call returns at its deadline.
+- **The dead letter and the logs of such a call were outside the caller's
+  `tracing` span**, and a subscriber installed with
+  `tracing::subscriber::with_default` did not receive them, because the thread
+  made for the call recorded them. The calling thread now records them, in its
+  current span and to its subscriber.
 
 **Deadlock detection:**
 
@@ -549,6 +572,10 @@ them by searching for the affected calls.
   awaits the `JoinHandle` (the actor task holds a reference of its own until
   `on_start` returns), and asserts that `upgrade()` returns `None`.
 
+- **Remove the code that handles `Error::Runtime`** (E0599). No call returns the
+  error any more. If that code handled a panic in the `Drop` of a message, see
+  the `blocking_*` item in the second group.
+
 - **Adjust lint attributes that cover generated code.** Except for E0453, these
   are warnings, and errors under `-D warnings`. The `expect`s below are reported
   as `unfulfilled_lint_expectations`.
@@ -615,8 +642,26 @@ them by searching for the affected calls.
   - `DiscardedAtShutdown` for each `tell` queued behind a message that panics in
     its `Drop` at shutdown, and `ActorStopped` for an undelivered message that
     panics in its `Drop`.
-  - `RuntimeUnavailable` for a `blocking_*` call that cannot start its thread or
-    its temporary runtime.
+
+- **A `blocking_*` call with a timeout, made outside a multi-thread runtime,
+  drops a message that it could not send on the calling thread.** This concerns
+  `blocking_tell(msg, Some(_))`, `blocking_ask(msg, Some(_))`,
+  `blocking_tell_priority` and `blocking_ask_priority`, called on a thread
+  without a runtime or on a `spawn_blocking` thread of a `current_thread`
+  runtime. Check the `Drop` of the messages sent there:
+  - A panic in it now unwinds through the call; 0.17.x returned
+    `Err(Error::Runtime)`. Wrap the call in `std::panic::catch_unwind` if the
+    caller has to continue.
+  - A `tokio::spawn` in it now panics on a thread without a runtime. In 0.17.x
+    the call returned its error and the task never ran. Enter a runtime on the
+    calling thread (`Handle::enter`), or spawn through a `Handle` that the
+    message holds.
+  - A task that it spawns on the caller's `current_thread` runtime now runs, and
+    blocking work that it starts no longer delays the call.
+
+  The dead letter and the logs of such a call now carry the caller's span and
+  reach a subscriber installed with `tracing::subscriber::with_default`. A test
+  that captures logs with such a subscriber now sees them.
 
 - **Shutdown no longer skips cleanup after a panic in the `Drop` of a leftover
   message or an idle stream.** The actor's own `Drop` now runs, every other
@@ -685,8 +730,8 @@ them by searching for the affected calls.
 - **Log filters and text comparisons may need an update.** The record "dropped N
   idle subscription(s) queued at shutdown" has the target `rsactor::mailbox` (was
   `rsactor::actor`); add that target to the filter, or filter on `rsactor`. The
-  `Display` texts of `Error::Runtime` and of the `Error::Send` from
-  `subscribe_idle` changed too (see Changed); match on the variant instead.
+  `Display` text of the `Error::Send` from `subscribe_idle` changed too (see
+  Changed); match on the variant instead.
 
 - **With `metrics`, `last_activity` is `Some(UNIX_EPOCH)` instead of `None`**
   for an actor whose work completed while the wall clock read before

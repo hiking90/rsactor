@@ -17,8 +17,6 @@
 //! - The reply channel was dropped before responding
 //! - The message was accepted but the actor terminated before processing it
 //!   (see [`DeadLetterReason::DiscardedAtShutdown`])
-//! - A `blocking_*` call could not start the thread or runtime it sends from
-//!   (see [`DeadLetterReason::RuntimeUnavailable`])
 //!
 //! # Observability
 //!
@@ -173,19 +171,6 @@ pub enum DeadLetterReason {
     /// drain. The sending call then discards and records the message itself, so
     /// this record can appear after the actor's `JoinHandle` has resolved.
     DiscardedAtShutdown,
-
-    /// A `blocking_*` call could not start the dedicated thread or temporary
-    /// Tokio runtime it needs, so the message was dropped before reaching the
-    /// mailbox.
-    ///
-    /// Only a call with a timeout, made outside a multi-thread runtime, uses them:
-    /// `blocking_tell` / `blocking_tell_priority` with a full mailbox or priority
-    /// slot, and `blocking_ask` / `blocking_ask_priority`. Spawning the thread
-    /// fails when the process hits its thread limit (`EAGAIN`) or cannot allocate
-    /// the thread's stack. The caller receives
-    /// [`Error::Runtime`](crate::Error::Runtime) carrying the underlying
-    /// [`std::io::Error`].
-    RuntimeUnavailable,
 }
 
 impl std::fmt::Display for DeadLetterReason {
@@ -195,7 +180,6 @@ impl std::fmt::Display for DeadLetterReason {
             DeadLetterReason::Timeout => write!(f, "timeout"),
             DeadLetterReason::ReplyDropped => write!(f, "reply dropped"),
             DeadLetterReason::DiscardedAtShutdown => write!(f, "discarded at shutdown"),
-            DeadLetterReason::RuntimeUnavailable => write!(f, "runtime unavailable"),
         }
     }
 }
@@ -220,8 +204,7 @@ impl std::fmt::Display for DeadLetterReason {
 ///   the [`Error::Timeout`](crate::Error::Timeout) variant can never drift.
 ///
 ///   **Caller-side records** ([`DeadLetterReason::ActorStopped`],
-///   [`DeadLetterReason::Timeout`], [`DeadLetterReason::ReplyDropped`],
-///   [`DeadLetterReason::RuntimeUnavailable`]) name
+///   [`DeadLetterReason::Timeout`], [`DeadLetterReason::ReplyDropped`]) name
 ///   the exact public API that failed, so the `blocking_*` variants keep their
 ///   own labels instead of folding into their async counterparts and a
 ///   dashboard can tell a blocking call site from an async one; a query that

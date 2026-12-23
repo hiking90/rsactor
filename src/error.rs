@@ -188,31 +188,6 @@ pub enum Error {
         /// The expected type name that the downcast failed to match
         expected_type: &'static str,
     },
-    /// Error from a runtime-level operation.
-    ///
-    /// Emitted when a `blocking_*` call with a timeout, made outside a
-    /// multi-thread runtime, cannot spawn its dedicated thread or build the
-    /// temporary Tokio runtime there, or when that thread panics. When the
-    /// thread cannot be spawned or the runtime cannot be built, the message
-    /// never reached the mailbox and is also recorded as a
-    /// [`RuntimeUnavailable`](crate::dead_letter::DeadLetterReason::RuntimeUnavailable)
-    /// dead letter; a worker-thread panic is not recorded, since the message
-    /// may already have been admitted. Actor *lifecycle* failures (`on_start` / `on_idle` /
-    /// `on_stop`) are **not** reported here — they surface through
-    /// [`ActorResult::Failed`](crate::ActorResult) carrying the actor's own
-    /// error type.
-    #[non_exhaustive]
-    Runtime {
-        /// ID of the actor the `blocking_*` call was addressed to
-        identity: Identity,
-        /// Additional context about the error
-        details: String,
-        /// Underlying cause, when one exists (e.g. the [`std::io::Error`] from
-        /// failing to build the runtime). Returned from
-        /// [`Error::source`](std::error::Error::source). `None` when the failure
-        /// has no chainable source (e.g. a worker-thread panic).
-        source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
-    },
     /// Error related to mailbox capacity configuration
     #[non_exhaustive]
     MailboxCapacity {
@@ -299,11 +274,6 @@ impl std::fmt::Display for Error {
                     "Failed to downcast reply from actor {identity} to expected type '{expected_type}'"
                 )
             }
-            Error::Runtime {
-                identity, details, ..
-            } => {
-                write!(f, "Blocking call to actor {identity} failed: {details}")
-            }
             Error::MailboxCapacity { message } => {
                 write!(f, "Mailbox capacity error: {message}")
             }
@@ -311,8 +281,7 @@ impl std::fmt::Display for Error {
             // returned from `source()` below, and a `Display` that repeats its
             // own source makes a chain-walking reporter (anyhow, eyre, or the
             // manual loop in `debugging_tips`' example) print the same text
-            // twice. Matches how `Error::Runtime` drops its `source` from the
-            // message.
+            // twice.
             //
             // Note this means `{}` alone no longer shows the panic message —
             // `std::error::Error` has no alternate-flag chain walking, so
@@ -344,10 +313,6 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Join { source, .. } => Some(source.as_ref()),
-            Error::Runtime {
-                source: Some(source),
-                ..
-            } => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -384,7 +349,6 @@ impl Error {
     /// | `Send` | ✗ No | Actor stopped or stopping; channel permanently closed |
     /// | `Receive` | ✗ No | Reply channel dropped; cannot recover |
     /// | `Downcast` | ✗ No | Type mismatch; programming error |
-    /// | `Runtime` | ✗ No | Failed to spawn/build the temporary blocking runtime |
     /// | `MailboxCapacity` | ✗ No | Configuration error |
     /// | `Join` | ✗ No | Task panic or cancellation |
     /// | `PriorityChannelNotEnabled` | ✗ No | Configuration error |
@@ -492,12 +456,6 @@ impl Error {
             Error::Downcast { .. } => &[
                 "The compiler guarantees the reply type, so this is a bug in rsactor, not in the \
                  message handler - please report it",
-            ],
-            Error::Runtime { .. } => &[
-                "Emitted when a blocking_* call fails to build or run its dedicated temporary runtime",
-                "Match on `Error::Runtime { source, .. }` and inspect `source` for the underlying cause (e.g. std::io::Error)",
-                "This usually indicates OS resource exhaustion (unable to spawn a thread or build a runtime)",
-                "Prefer calling blocking_* from within an existing multi-thread runtime, or use the async ask()/tell() APIs",
             ],
             Error::MailboxCapacity { .. } => &[
                 "Mailbox capacity must be greater than 0 and at most tokio::sync::Semaphore::MAX_PERMITS",
@@ -611,13 +569,6 @@ mod tests {
         };
         assert!(!downcast_err.is_retryable());
 
-        let runtime_err = Error::Runtime {
-            identity,
-            details: "test error".into(),
-            source: None,
-        };
-        assert!(!runtime_err.is_retryable());
-
         let mailbox_err = Error::MailboxCapacity {
             message: "invalid capacity",
         };
@@ -646,11 +597,6 @@ mod tests {
                 identity,
                 expected_type: "String",
             },
-            Error::Runtime {
-                identity,
-                details: "test".into(),
-                source: None,
-            },
             Error::MailboxCapacity { message: "test" },
         ];
 
@@ -661,27 +607,6 @@ mod tests {
                 assert!(tip.len() > 10, "Tip too short to be useful: {}", tip);
             }
         }
-    }
-
-    #[test]
-    fn runtime_error_tips_are_specific() {
-        let identity = Identity::new(1, "TestActor");
-        let err = Error::Runtime {
-            identity,
-            details: "test".into(),
-            source: None,
-        };
-        let tips = err.debugging_tips();
-
-        let tips_text = tips.join(" ");
-        assert!(
-            tips_text.contains("blocking"),
-            "Runtime tips should mention the blocking_* runtime source"
-        );
-        assert!(
-            tips_text.contains("source"),
-            "Runtime tips should point at the chainable source"
-        );
     }
 
     #[test]
@@ -785,14 +710,6 @@ mod tests {
                 &["Failed to downcast reply", "String"],
             ),
             (
-                Error::Runtime {
-                    identity,
-                    details: "panic in handler".into(),
-                    source: None,
-                },
-                &["Blocking call to actor", "failed: panic in handler"],
-            ),
-            (
                 Error::MailboxCapacity {
                     message: "capacity must be > 0",
                 },
@@ -843,30 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_error_display_format() {
-        let identity = Identity::new(1, "TestActor");
-        let error = Error::Runtime {
-            identity,
-            details: "Test runtime error details".to_string(),
-            source: None,
-        };
-
-        let display_str = format!("{error}");
-        assert!(
-            display_str.contains("Blocking call to actor"),
-            "Display should mention the blocking call"
-        );
-        assert!(
-            display_str.contains("TestActor"),
-            "Display should contain actor name"
-        );
-        assert!(
-            display_str.contains("Test runtime error details"),
-            "Display should contain error details"
-        );
-    }
-
-    #[test]
     fn error_source_returns_none_for_non_join() {
         let identity = Identity::new(1, "TestActor");
 
@@ -888,11 +781,6 @@ mod tests {
                 identity,
                 expected_type: "String",
             },
-            Error::Runtime {
-                identity,
-                details: "test".into(),
-                source: None,
-            },
             Error::MailboxCapacity { message: "test" },
         ];
 
@@ -903,25 +791,6 @@ mod tests {
                 err
             );
         }
-    }
-
-    #[test]
-    fn runtime_error_with_source_exposes_source() {
-        let identity = Identity::new(1, "TestActor");
-        let io_err = std::io::Error::other("boom");
-        let err = Error::Runtime {
-            identity,
-            details: "Failed to build blocking runtime".into(),
-            source: Some(std::sync::Arc::new(io_err)),
-        };
-
-        let source = err
-            .source()
-            .expect("Runtime error with a cause should expose source()");
-        assert!(
-            source.to_string().contains("boom"),
-            "source() should surface the underlying io::Error message"
-        );
     }
 
     #[tokio::test]

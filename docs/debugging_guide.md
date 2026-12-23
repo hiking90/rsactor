@@ -58,7 +58,6 @@ where
 | `Send` | No | Actor stopped or stopping; channel permanently closed |
 | `Receive` | No | Reply channel dropped; cannot recover |
 | `Downcast` | No | Type mismatch; programming error |
-| `Runtime` | No | A `blocking_*` call could not spawn its thread or build its temporary runtime, or the worker thread panicked |
 | `MailboxCapacity` | No | Configuration error |
 | `Join` | No | Task panic or cancellation |
 
@@ -104,7 +103,6 @@ Dead letters are messages that could not be delivered to their intended recipien
 | `tell_with_timeout` or `ask_with_timeout` exceeds duration | `Timeout` |
 | Handler panics, or the actor stops, before an `ask` is answered | `ReplyDropped` |
 | `tell` accepted into the mailbox, but the actor terminated before processing it (e.g. still queued when `kill()` runs) | `DiscardedAtShutdown` |
-| `blocking_*` call cannot spawn its dedicated thread or build its runtime | `RuntimeUnavailable` |
 
 ### Observing Dead Letters
 

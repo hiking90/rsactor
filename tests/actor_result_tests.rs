@@ -597,7 +597,7 @@ async fn test_all_boolean_combinations() {
     assert!(!result6.is_completed() && result6.was_killed() && result6.is_stop_failed());
 }
 
-// === Error::Runtime Tests ===
+// === Blocking calls outside a runtime ===
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_blocking_tell_works_outside_runtime() {

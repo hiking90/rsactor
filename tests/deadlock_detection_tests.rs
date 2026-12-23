@@ -510,11 +510,11 @@ impl Message<BlockingSelfAsk> for SlowPathActor {
     type Reply = u32;
 
     async fn handle(&mut self, _: BlockingSelfAsk, actor_ref: &ActorRef<Self>) -> u32 {
-        // With a current_thread runtime entered the blocking_* call takes the
-        // slow path, and block_in_place lets it block there. Regression: with a
-        // timeout the CURRENT_ACTOR task-local did not propagate to the
-        // dedicated thread, and without one the call registered no edge, so
-        // this self-cycle hung instead of panicking.
+        // With a current_thread runtime entered the blocking_* call does not
+        // take the multi-thread path, and block_in_place lets it block here.
+        // Regression: with a timeout the call once waited where the
+        // CURRENT_ACTOR task-local was not visible, and without one it
+        // registered no edge, so this self-cycle hung instead of panicking.
         tokio::task::block_in_place(|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()

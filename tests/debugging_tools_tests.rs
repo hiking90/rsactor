@@ -571,8 +571,8 @@ fn test_dead_letter_reason_display() {
         "reply dropped"
     );
     assert_eq!(
-        format!("{}", DeadLetterReason::RuntimeUnavailable),
-        "runtime unavailable"
+        format!("{}", DeadLetterReason::DiscardedAtShutdown),
+        "discarded at shutdown"
     );
 }
 

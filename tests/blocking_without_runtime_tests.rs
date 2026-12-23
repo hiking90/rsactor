@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tests for blocking methods when no tokio runtime is active.
-//! These tests verify that tell_blocking and ask_blocking can create
-//! their own runtime when called outside of any tokio context.
+//! These tests verify that `blocking_tell` and `blocking_ask` wait on the
+//! calling thread, with and without a timeout, when called outside of any
+//! tokio context.
 
 use std::time::Duration;
 
@@ -310,8 +311,8 @@ async fn test_blocking_ask_with_timeout() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_blocking_with_timeout_inside_tokio_context() {
-    // Test that blocking methods with timeout work even inside tokio spawn_blocking
-    // This tests the separate thread + runtime approach
+    // Test that blocking methods with timeout work even inside tokio spawn_blocking.
+    // On a multi-thread runtime that thread waits inside block_in_place.
     let (actor_ref, handle) = spawn::<RuntimelessTestActor>(0);
 
     // Give actor time to start
@@ -590,6 +591,32 @@ fn test_deadline_calls_do_not_use_up_the_callers_coop_budget() {
     futures::executor::block_on(calls).unwrap();
 }
 
+// A message that is not admitted is dropped by the call itself, on the calling
+// thread. The next tests observe that through the `Drop` of the message.
+
+type CallWith<M> = fn(&ActorRef<RuntimelessTestActor>, M, Duration) -> rsactor::Result<()>;
+
+/// The four calls that take a timeout, sending a message of the caller's choice.
+fn bounded_calls_with<M: Send + 'static>() -> [(&'static str, CallWith<M>); 4]
+where
+    RuntimelessTestActor: Message<M, Reply = ()>,
+{
+    [
+        ("blocking_tell", |actor_ref, msg, timeout| {
+            actor_ref.blocking_tell(msg, Some(timeout))
+        }),
+        ("blocking_ask", |actor_ref, msg, timeout| {
+            actor_ref.blocking_ask(msg, Some(timeout))
+        }),
+        ("blocking_tell_priority", |actor_ref, msg, timeout| {
+            actor_ref.blocking_tell_priority(msg, timeout)
+        }),
+        ("blocking_ask_priority", |actor_ref, msg, timeout| {
+            actor_ref.blocking_ask_priority(msg, timeout)
+        }),
+    ]
+}
+
 /// Its `Drop` spawns a task that reports to the test.
 struct SpawnsOnDrop(std::sync::mpsc::Sender<()>);
 
@@ -606,50 +633,193 @@ impl Message<SpawnsOnDrop> for RuntimelessTestActor {
 }
 
 /// A message that is not delivered is dropped where its `Drop` reaches the
-/// caller's runtime.
+/// caller's runtime: on a worker of a multi-thread runtime, and on a thread
+/// that a `current_thread` runtime lets block.
 #[test]
 fn test_undelivered_message_is_dropped_in_the_callers_runtime() {
-    type Call = fn(&ActorRef<RuntimelessTestActor>, SpawnsOnDrop, Duration) -> rsactor::Result<()>;
-    let calls: [(&str, Call); 4] = [
-        ("blocking_tell", |actor_ref, msg, timeout| {
-            actor_ref.blocking_tell(msg, Some(timeout))
-        }),
-        ("blocking_ask", |actor_ref, msg, timeout| {
-            actor_ref.blocking_ask(msg, Some(timeout))
-        }),
-        ("blocking_tell_priority", |actor_ref, msg, timeout| {
-            actor_ref.blocking_tell_priority(msg, timeout)
-        }),
-        ("blocking_ask_priority", |actor_ref, msg, timeout| {
-            actor_ref.blocking_ask_priority(msg, timeout)
-        }),
-    ];
+    let multi_thread = tokio::runtime::Runtime::new().unwrap();
+    // Without a time driver: the deadline does not use the caller's runtime.
+    let current_thread = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
 
-    let callers = tokio::runtime::Runtime::new().unwrap();
-    for (name, call) in calls {
-        for mailbox_closes in [false, true] {
-            let actors = tokio::runtime::Runtime::new().unwrap();
-            let actor_ref = spawn_stalled(&actors);
-            let (task_ran, reported) = std::sync::mpsc::channel();
-            let timeout = Duration::from_millis(if mailbox_closes { 10_000 } else { 50 });
-            let result =
-                callers.spawn(async move { call(&actor_ref, SpawnsOnDrop(task_ran), timeout) });
-            if mailbox_closes {
-                std::thread::sleep(Duration::from_millis(50)); // lets the call begin to wait
-                actors.shutdown_background();
-            }
+    for (name, call) in bounded_calls_with::<SpawnsOnDrop>() {
+        for (caller, callers, on_blocking_thread) in [
+            ("multi_thread worker", &multi_thread, false),
+            ("current_thread spawn_blocking", &current_thread, true),
+        ] {
+            for mailbox_closes in [false, true] {
+                let case = format!("{name}, {caller}, mailbox closes: {mailbox_closes}");
+                let actors = tokio::runtime::Runtime::new().unwrap();
+                let actor_ref = spawn_stalled(&actors);
+                let (task_ran, reported) = std::sync::mpsc::channel();
+                let timeout = Duration::from_millis(if mailbox_closes { 10_000 } else { 50 });
+                let call = move || call(&actor_ref, SpawnsOnDrop(task_ran), timeout);
+                let result = if on_blocking_thread {
+                    callers.spawn_blocking(call)
+                } else {
+                    callers.spawn(async move { call() })
+                };
+                if mailbox_closes {
+                    std::thread::sleep(Duration::from_millis(50)); // lets the call begin to wait
+                    actors.shutdown_background();
+                }
 
-            let result = callers.block_on(result).expect("the call panicked");
-            match result {
-                Err(rsactor::Error::Send { .. }) if mailbox_closes => {}
-                Err(rsactor::Error::Timeout { .. }) if !mailbox_closes => {}
-                other => panic!("{name}, mailbox closes: {mailbox_closes}: {other:?}"),
+                let result = callers.block_on(result).expect("the call panicked");
+                match result {
+                    Err(rsactor::Error::Send { .. }) if mailbox_closes => {}
+                    Err(rsactor::Error::Timeout { .. }) if !mailbox_closes => {}
+                    other => panic!("{case}: {other:?}"),
+                }
+                // Waits on another thread, so that a current_thread runtime
+                // runs the task in the meantime.
+                let reported = callers.block_on(async {
+                    tokio::task::spawn_blocking(move || {
+                        reported.recv_timeout(Duration::from_secs(10))
+                    })
+                    .await
+                    .unwrap()
+                });
+                assert_eq!(reported, Ok(()), "{case}: the task did not run");
             }
-            assert_eq!(
-                reported.recv_timeout(Duration::from_secs(10)),
-                Ok(()),
-                "{name}, mailbox closes: {mailbox_closes}: the task did not run"
+        }
+    }
+}
+
+/// Its `Drop` reports the thread it runs on.
+struct ReportsDropThread(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+impl Drop for ReportsDropThread {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+impl Message<ReportsDropThread> for RuntimelessTestActor {
+    type Reply = ();
+    async fn handle(&mut self, _: ReportsDropThread, _: &ActorRef<Self>) -> Self::Reply {}
+}
+
+/// The call does not hand the message to another thread to wait: the one that
+/// drops it is the one that called.
+#[test]
+fn test_undelivered_message_is_dropped_on_the_calling_thread() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let actor_ref = spawn_stalled(&runtime);
+    for (name, call) in bounded_calls_with::<ReportsDropThread>() {
+        for in_runtime in [false, true] {
+            let _context = in_runtime.then(|| runtime.enter());
+            let (dropped_on, reported) = std::sync::mpsc::channel();
+            let result = call(
+                &actor_ref,
+                ReportsDropThread(dropped_on),
+                Duration::from_millis(50),
             );
+            assert!(
+                matches!(result, Err(rsactor::Error::Timeout { .. })),
+                "{name}, in runtime: {in_runtime}: {result:?}"
+            );
+            assert_eq!(
+                reported.try_recv(),
+                Ok(std::thread::current().id()),
+                "{name}, in runtime: {in_runtime}"
+            );
+        }
+    }
+}
+
+/// Its `Drop` starts blocking work that ends when the test lets it, or after
+/// three seconds.
+struct BlocksPoolOnDrop(Option<std::sync::mpsc::Receiver<()>>);
+
+impl Drop for BlocksPoolOnDrop {
+    fn drop(&mut self) {
+        let gate = self.0.take().unwrap();
+        tokio::task::spawn_blocking(move || {
+            let _ = gate.recv_timeout(Duration::from_secs(3));
+        });
+    }
+}
+
+impl Message<BlocksPoolOnDrop> for RuntimelessTestActor {
+    type Reply = ();
+    async fn handle(&mut self, _: BlocksPoolOnDrop, _: &ActorRef<Self>) -> Self::Reply {}
+}
+
+/// The blocking work belongs to the caller's runtime, and the call does not
+/// wait for it. A runtime made for the call would, when it is dropped.
+#[test]
+fn test_blocking_work_started_by_a_drop_does_not_extend_the_call() {
+    let actors = tokio::runtime::Runtime::new().unwrap();
+    let stalled = spawn_stalled(&actors);
+    for (name, call) in bounded_calls_with::<BlocksPoolOnDrop>() {
+        let actor_ref = stalled.clone();
+        let callers = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (open, gate) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let result = callers.block_on(async {
+            tokio::task::spawn_blocking(move || {
+                call(
+                    &actor_ref,
+                    BlocksPoolOnDrop(Some(gate)),
+                    Duration::from_millis(50),
+                )
+            })
+            .await
+            .expect("the call panicked")
+        });
+        let elapsed = started.elapsed();
+        // Ends the blocking work, which dropping `callers` waits for.
+        drop(open);
+
+        assert!(
+            matches!(result, Err(rsactor::Error::Timeout { .. })),
+            "{name}: {result:?}"
+        );
+        assert!(elapsed < Duration::from_millis(1500), "{name}: {elapsed:?}");
+    }
+}
+
+/// Its `Drop` panics, without running the panic hook.
+struct PanicsOnDrop;
+
+const DROP_PANIC: &str = "drop of an undelivered message";
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            std::panic::resume_unwind(Box::new(DROP_PANIC));
+        }
+    }
+}
+
+impl Message<PanicsOnDrop> for RuntimelessTestActor {
+    type Reply = ();
+    async fn handle(&mut self, _: PanicsOnDrop, _: &ActorRef<Self>) -> Self::Reply {}
+}
+
+/// The panic unwinds through the call, with its payload, instead of becoming
+/// an error.
+#[test]
+fn test_panic_of_an_undelivered_message_reaches_the_caller() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let actor_ref = spawn_stalled(&runtime);
+    for (name, call) in bounded_calls_with::<PanicsOnDrop>() {
+        for in_runtime in [false, true] {
+            let _context = in_runtime.then(|| runtime.enter());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                call(&actor_ref, PanicsOnDrop, Duration::from_millis(50))
+            }));
+            match outcome {
+                Err(payload) => assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&DROP_PANIC),
+                    "{name}, in runtime: {in_runtime}"
+                ),
+                Ok(result) => panic!("{name}, in runtime: {in_runtime}: returned {result:?}"),
+            }
         }
     }
 }
@@ -667,11 +837,14 @@ impl std::io::Write for LogBuffer {
     }
 }
 
-/// The span has to reach the thread that a call outside a runtime waits on.
+/// The call records its dead letter on the calling thread, where the caller's
+/// span is entered.
 #[test]
 fn test_dead_letter_is_recorded_in_the_callers_span() {
-    // Global, because a scoped subscriber does not reach that thread. Records of
-    // the other tests are not in a `caller` span.
+    // Global, because the other tests of this binary record dead letters on
+    // threads without a subscriber, and `tracing` caches for the whole process
+    // whether a callsite has one (`blocking_scoped_subscriber_tests` covers a
+    // scoped subscriber). Records of the other tests are not in a `caller` span.
     let log = LogBuffer::default();
     let writer = log.clone();
     tracing_subscriber::fmt()
@@ -707,18 +880,18 @@ fn test_dead_letter_is_recorded_in_the_callers_span() {
     }
 }
 
-// On a current_thread runtime, the block_in_place fast path is NOT eligible
-// (block_in_place requires multi_thread). The blocking_* APIs must therefore
-// fall through to the spawn-thread + new-runtime path. These tests pin that
-// behaviour by invoking from `tokio::task::spawn_blocking` so that the test
-// task yields and the runtime's sole thread is free to drive the actor.
-// Calling the blocking_* APIs directly from `async fn` (or via a synchronous
-// `std::thread::spawn(...).join()`) on a current_thread runtime would
-// deadlock — the single runtime thread would be parked while the actor
-// needed it to make progress. This is a fundamental property of
+// On a current_thread runtime, block_in_place is NOT available (it requires
+// multi_thread). From a thread that may block, the blocking_* APIs wait on
+// that thread without it. These tests pin that behaviour by invoking from
+// `tokio::task::spawn_blocking` so that the test task yields and the runtime's
+// sole thread is free to drive the actor.
+// Calling the blocking_* APIs directly from `async fn` on a current_thread
+// runtime panics when the call has to wait, and calling them via a synchronous
+// `std::thread::spawn(...).join()` parks the single runtime thread while the
+// actor needs it to make progress. This is a fundamental property of
 // current_thread runtimes, not a regression.
-// `timeout: None` is omitted here because the fallback uses `blocking_send`
-// directly which still panics in async context.
+// `timeout: None` is not covered here; from a `spawn_blocking` thread it uses
+// tokio's `blocking_send` and `blocking_recv`.
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_blocking_tell_with_timeout_on_current_thread_runtime() {
