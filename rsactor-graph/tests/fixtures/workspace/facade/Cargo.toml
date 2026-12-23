@@ -1,0 +1,11 @@
+[package]
+name = "facade"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+router = { path = "../router" }
+
+[dev-dependencies]
+codegen = { path = "../codegen" }

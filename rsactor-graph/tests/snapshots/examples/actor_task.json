@@ -148,7 +148,7 @@
   "report": {
     "entries": [
       {
-        "category": "macro_candidate",
+        "category": "macro-candidate",
         "location": {
           "file": "examples/actor_task.rs",
           "line": 94

@@ -182,7 +182,7 @@
   "report": {
     "entries": [
       {
-        "category": "unresolved_edge",
+        "category": "unresolved-edge",
         "location": {
           "file": "examples/ask_join_demo.rs",
           "line": 176
@@ -191,7 +191,7 @@
         "detail": ".ask_join(..): message type not determined"
       },
       {
-        "category": "unresolved_edge",
+        "category": "unresolved-edge",
         "location": {
           "file": "examples/ask_join_demo.rs",
           "line": 219

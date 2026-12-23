@@ -5,9 +5,9 @@
 //!
 //! The tool parses source files with `syn` (no type inference) and builds a
 //! type-level graph: actor types, the messages each one handles, and the
-//! references, spawns and sends between them. A call it cannot judge goes to
-//! the report instead of becoming a guessed edge. Usage and the meaning of
-//! the output are described in the crate's README.
+//! references, spawns and sends between them. An edge that is known to be a guess
+//! is marked as such, and a call the tool cannot judge goes to the report. Usage
+//! and the meaning of the output are described in the crate's README.
 //!
 //! Pipeline: [`crate_tree`] loads module trees, [`resolve`] builds the name
 //! index, [`types`] turns `syn::Type` into [`types::Ty`], [`discover`]
@@ -25,6 +25,7 @@ pub mod types;
 pub mod view;
 pub mod workspace;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate_tree::Crate;
@@ -36,11 +37,15 @@ pub struct CrateSpec {
     /// Crate name as written in paths (`-` already replaced by `_`).
     pub name: String,
     /// Target id, unique within one scan, e.g. `lib:app`, `bin:app`,
-    /// `example:basic`. Part of every node key, because a lib and a bin
-    /// of the same package share the crate name.
+    /// `example:basic`. Part of the id of actor and function nodes, because a
+    /// lib and a bin of the same package share the crate name. The `main`s of
+    /// all targets are one node.
     pub target: String,
     /// Crate root source file.
     pub root: PathBuf,
+    /// Dependencies the manifest renames: the name written in this crate's
+    /// paths to the crate's own name.
+    pub renames: HashMap<String, String>,
 }
 
 /// Everything one scan needs: the crates whose call sites produce edges and

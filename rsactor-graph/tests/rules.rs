@@ -22,6 +22,7 @@ fn spec(kind: &str, name: &str, root: PathBuf) -> CrateSpec {
         name: name.to_string(),
         target: format!("{kind}:{name}"),
         root,
+        renames: Default::default(),
     }
 }
 
@@ -685,9 +686,10 @@ fn tuple_scrutinees_and_branch_initializers() {
         measured_locations(&output, "tuple", EdgeKind::Tell, ping),
         2
     );
+    // `return` in one arm, `bail!` in the other.
     assert_eq!(
         measured_locations(&output, "branches", EdgeKind::Tell, ping),
-        1
+        2
     );
     assert_eq!(
         measured_locations(

@@ -6,13 +6,15 @@
 //! Unlike the DOT readability options, focus narrows every output format,
 //! because the user asked for a smaller scope.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use crate::model::{Node, Output};
 
 /// Keeps the nodes within `depth` edges of the actor named `query`,
 /// following edges in both directions. `query` matches an actor's full path
-/// or, if unique, its trailing segments (`Router`, `net::Router`).
+/// or, if unique, its trailing segments (`Router`, `net::Router`); a node id
+/// tells apart a lib and a bin actor that share a path. A type-erased handler
+/// counts as joined to each of its candidates, which receive what it is sent.
 ///
 /// Only edges the search walked are kept: at least one end must be closer
 /// than `depth` to the focused actor. With `depth` 1 that is the edges
@@ -20,40 +22,45 @@ use crate::model::{Node, Output};
 /// the neighbours talk to each other, which for a hub actor (a database
 /// actor everyone asks) is most of the graph again.
 pub fn focus(output: Output, query: &str, depth: usize) -> Result<Output, String> {
+    let actors = || {
+        output.graph.nodes.iter().filter_map(|node| match node {
+            Node::Actor(a) => Some((a.id.as_str(), a.path.as_str())),
+            Node::ExternalActor(a) => Some((a.id.as_str(), a.path.as_str())),
+            _ => None,
+        })
+    };
     let suffix = format!("::{query}");
-    let matches: Vec<&str> = output
-        .actors()
-        .filter(|a| a.path == query || a.path.ends_with(&suffix))
-        .map(|a| a.id.as_str())
+    let mut matches: Vec<&str> = actors()
+        .filter(|(id, path)| *id == query || *path == query)
+        .map(|(id, _)| id)
         .collect();
+    if matches.is_empty() {
+        matches = actors()
+            .filter(|(_, path)| path.ends_with(&suffix))
+            .map(|(id, _)| id)
+            .collect();
+    }
     let start = match matches.as_slice() {
         [only] => only.to_string(),
         [] => return Err(format!("no actor matches `{query}`")),
         several => {
-            let paths: Vec<String> = several
-                .iter()
-                .filter_map(|id| match output.node(id) {
-                    Some(Node::Actor(a)) => Some(a.path.clone()),
-                    _ => None,
-                })
-                .collect();
             return Err(format!(
                 "`{query}` matches several actors: {}",
-                paths.join(", ")
+                several.join(", ")
             ));
         }
     };
 
+    let edges = output.graph.edges.iter();
+    let sent = edges.map(|edge| (edge.from.as_str(), edge.to.as_str()));
+    let handled = output.graph.nodes.iter().filter_map(|node| match node {
+        Node::Handlers(h) => Some(h.candidates.iter().map(|c| (h.id.as_str(), c.as_str()))),
+        _ => None,
+    });
     let mut neighbours: HashMap<&str, Vec<&str>> = HashMap::new();
-    for edge in &output.graph.edges {
-        neighbours
-            .entry(edge.from.as_str())
-            .or_default()
-            .push(edge.to.as_str());
-        neighbours
-            .entry(edge.to.as_str())
-            .or_default()
-            .push(edge.from.as_str());
+    for (from, to) in sent.chain(handled.flatten()) {
+        neighbours.entry(from).or_default().push(to);
+        neighbours.entry(to).or_default().push(from);
     }
     let mut distance: HashMap<String, usize> = HashMap::from([(start.clone(), 0)]);
     let mut frontier = vec![start];
@@ -68,8 +75,10 @@ pub fn focus(output: Output, query: &str, depth: usize) -> Result<Output, String
             }
         }
         frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
     }
-    let kept: BTreeSet<String> = distance.keys().cloned().collect();
     let walked = |from: &str, to: &str| match (distance.get(from), distance.get(to)) {
         (Some(a), Some(b)) => (*a).min(*b) < depth,
         _ => false,
@@ -81,7 +90,7 @@ pub fn focus(output: Output, query: &str, depth: usize) -> Result<Output, String
         mut graph,
         report,
     } = output;
-    graph.nodes.retain(|n| kept.contains(n.id()));
+    graph.nodes.retain(|n| distance.contains_key(n.id()));
     graph.edges.retain(|e| walked(&e.from, &e.to));
     Ok(Output {
         schema_version,
