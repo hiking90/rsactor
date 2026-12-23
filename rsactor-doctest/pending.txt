@@ -24,11 +24,3 @@ book/src/macros.md
 book/src/macros/unified_macro.md
 book/src/timeouts.md
 docs/FAQ.md
-docs/best_practices.md
-docs/deadlock_detection.md
-docs/debugging_guide.md
-docs/getting_started.md
-docs/handler_traits_design.md
-docs/metrics.md
-docs/tell_error_logging.md
-docs/tracing.md

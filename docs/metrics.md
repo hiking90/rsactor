@@ -9,7 +9,7 @@ To use the metrics functionality, enable the `metrics` feature flag.
 ```toml
 # Cargo.toml
 [dependencies]
-rsactor = { version = "0.12", features = ["metrics"] }
+rsactor = { version = "0.18", features = ["metrics"] }
 ```
 
 ## Basic Usage
@@ -37,7 +37,7 @@ impl MyActor {
 
 #[tokio::main]
 async fn main() {
-    let (actor_ref, _handle) = spawn::<MyActor>(());
+    let (actor_ref, _handle) = spawn::<MyActor>(MyActor);
 
     // Send messages
     for _ in 0..100 {
@@ -61,6 +61,26 @@ async fn main() {
 
 You can also query individual metrics instead of the full snapshot.
 
+<!-- doctest
+use rsactor::{message_handlers, spawn, Actor, ActorRef, MetricsSnapshot};
+use std::time::Duration;
+
+#[derive(Actor)]
+struct MyActor;
+struct Work;
+
+#[message_handlers]
+impl MyActor {
+    #[handler]
+    async fn handle_work(&mut self, _msg: Work, _ctx: &ActorRef<Self>) {}
+}
+
+async fn example(actor_ref: ActorRef<MyActor>) -> rsactor::Result<()> {
+{block}
+Ok(())
+}
+-->
+
 ```rust
 // Query individual metrics
 let message_count = actor_ref.message_count();
@@ -83,6 +103,9 @@ let uptime = actor_ref.uptime();
 | `priority_message_count` | `u64` | Total number of priority-channel messages processed |
 | `avg_priority_processing_time` | `Duration` | Average processing time per priority message |
 | `max_priority_processing_time` | `Duration` | Maximum priority-message processing time observed |
+| `idle_event_count` | `u64` | Number of idle events for which `on_idle` returned `Ok` |
+| `avg_idle_processing_time` | `Duration` | Average time spent in `on_idle` per counted event |
+| `max_idle_processing_time` | `Duration` | Maximum time spent in a single counted `on_idle` call |
 | `uptime` | `Duration` | Time elapsed since actor started |
 | `last_activity` | `Option<SystemTime>` | Timestamp of the last completed message (regular or priority) or idle event |
 
@@ -97,7 +120,13 @@ let uptime = actor_ref.uptime();
 | `priority_message_count()` | `u64` | Number of priority-channel messages processed |
 | `avg_priority_processing_time()` | `Duration` | Average priority-message processing time |
 | `max_priority_processing_time()` | `Duration` | Maximum priority-message processing time |
+| `idle_event_count()` | `u64` | Number of idle events for which `on_idle` returned `Ok` |
+| `avg_idle_processing_time()` | `Duration` | Average `on_idle` time per counted event |
+| `max_idle_processing_time()` | `Duration` | Maximum `on_idle` time of a counted event |
 | `uptime()` | `Duration` | Actor uptime |
+| `last_activity()` | `Option<SystemTime>` | Timestamp of the last completed message or idle event |
+
+The priority counters stay at zero for an actor spawned without `SpawnOptions::with_priority`, and the idle counters for one spawned without the idle channel (`SpawnOptions::with_idle` or `with_idle_capacity`).
 
 ## Usage Examples
 
@@ -153,7 +182,7 @@ async fn monitor_actor(actor_ref: ActorRef<MyActor>) {
 Metrics remain accessible through `ActorRef` even after the actor has stopped.
 
 ```rust
-let (actor_ref, handle) = spawn::<MyActor>(());
+let (actor_ref, handle) = spawn::<MyActor>(MyActor);
 
 // Process messages
 actor_ref.tell(Work).await?;
@@ -222,20 +251,33 @@ rsactor only exposes metrics. Integration with monitoring systems like Prometheu
 ```rust
 // Example: Converting to Prometheus format
 fn to_prometheus_format(actor_name: &str, m: &MetricsSnapshot) -> String {
-    format!(
-        r#"# HELP actor_message_count Total messages processed
-# TYPE actor_message_count counter
-actor_message_count{{actor="{}"}} {}
-# HELP actor_processing_time_avg Average processing time in seconds
-# TYPE actor_processing_time_avg gauge
-actor_processing_time_avg{{actor="{}"}} {}
-# HELP actor_processing_time_max Max processing time in seconds
-# TYPE actor_processing_time_max gauge
-actor_processing_time_max{{actor="{}"}} {}
-"#,
-        actor_name, m.message_count,
-        actor_name, m.avg_processing_time.as_secs_f64(),
-        actor_name, m.max_processing_time.as_secs_f64()
-    )
+    let samples = [
+        (
+            "actor_message_count",
+            "counter",
+            "Total messages processed",
+            m.message_count as f64,
+        ),
+        (
+            "actor_processing_time_avg",
+            "gauge",
+            "Average processing time in seconds",
+            m.avg_processing_time.as_secs_f64(),
+        ),
+        (
+            "actor_processing_time_max",
+            "gauge",
+            "Max processing time in seconds",
+            m.max_processing_time.as_secs_f64(),
+        ),
+    ];
+
+    let mut out = String::new();
+    for (name, kind, help, value) in samples {
+        out.push_str(&format!("# HELP {name} {help}\n"));
+        out.push_str(&format!("# TYPE {name} {kind}\n"));
+        out.push_str(&format!("{name}{{actor=\"{actor_name}\"}} {value}\n"));
+    }
+    out
 }
 ```

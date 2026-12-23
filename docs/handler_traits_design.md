@@ -14,18 +14,92 @@ Handler traits are divided into three categories:
 
 ## Quick Start
 
+<!-- doctest
+use rsactor::{
+    message_handlers, Actor, ActorControl, ActorRef, AskHandler, BoxFuture, Identity, Result,
+    TellHandler, WeakActorControl, WeakAskHandler, WeakTellHandler,
+};
+use std::fmt;
+use std::time::Duration;
+
+struct Ping {
+    timestamp: u64,
+}
+type Msg = Ping;
+struct GetStatus;
+struct Status {
+    name: String,
+    message_count: u32,
+}
+
+#[derive(Actor)]
+struct CounterActor {
+    count: u32,
+}
+#[derive(Actor)]
+struct LoggerActor {
+    lines: u32,
+}
+
+#[message_handlers]
+impl CounterActor {
+    #[handler]
+    async fn handle_ping(&mut self, msg: Ping, _: &ActorRef<Self>) {
+        self.count += msg.timestamp as u32;
+    }
+
+    #[handler]
+    async fn handle_get_status(&mut self, _: GetStatus, _: &ActorRef<Self>) -> Status {
+        Status {
+            name: "counter".to_string(),
+            message_count: self.count,
+        }
+    }
+}
+
+#[message_handlers]
+impl LoggerActor {
+    #[handler]
+    async fn handle_ping(&mut self, msg: Ping, _: &ActorRef<Self>) {
+        self.lines += msg.timestamp as u32;
+    }
+
+    #[handler]
+    async fn handle_get_status(&mut self, _: GetStatus, _: &ActorRef<Self>) -> Status {
+        Status {
+            name: "logger".to_string(),
+            message_count: self.lines,
+        }
+    }
+}
+
+async fn example(
+    actor_a: ActorRef<CounterActor>,
+    actor_b: ActorRef<LoggerActor>,
+    counter_actor: ActorRef<CounterActor>,
+    logger_actor: ActorRef<LoggerActor>,
+    worker_actor: ActorRef<CounterActor>,
+    actor_ref: ActorRef<CounterActor>,
+    actor: ActorRef<CounterActor>,
+    msg: Msg,
+) -> Result<()> {
+{block}
+Ok(())
+}
+-->
+
 ```rust
-use rsactor::{TellHandler, AskHandler, WeakTellHandler, WeakAskHandler};
+use rsactor::TellHandler;
 
 // Manage different Actor types in a single collection
-let handlers: Vec<Box<dyn TellHandler<PingMsg>>> = vec![
+let handlers: Vec<Box<dyn TellHandler<Ping>>> = vec![
     (&actor_a).into(),  // From<&ActorRef<T>>
     actor_b.into(),     // From<ActorRef<T>>
 ];
 
 // Send messages to all handlers
 for handler in &handlers {
-    handler.tell(PingMsg { timestamp: 12345 }).await?;
+    handler.tell(Ping { timestamp: 12345 }).await?;
 }
 ```
 
@@ -47,8 +121,12 @@ pub trait TellHandler<M: Send + 'static>: Send + Sync {
     fn downgrade(&self) -> Box<dyn WeakTellHandler<M>>;
 
     fn as_control(&self) -> &dyn ActorControl;  // Access lifecycle control
+
+    fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;  // Backs the Debug impl
 }
 ```
+
+`Result` is `rsactor::Result`, and `BoxFuture` is `rsactor::BoxFuture`, a pinned and boxed `Send` future. `ActorRef<T>` implements the trait for every message type `M` that `T` handles, so the listings in this page matter only when you implement one of the traits yourself.
 
 **Usage Example:**
 
@@ -85,6 +163,8 @@ pub trait AskHandler<M: Send + 'static, R: Send + 'static>: Send + Sync {
     fn downgrade(&self) -> Box<dyn WeakAskHandler<M, R>>;
 
     fn as_control(&self) -> &dyn ActorControl;  // Access lifecycle control
+
+    fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;  // Backs the Debug impl
 }
 ```
 
@@ -117,6 +197,7 @@ pub trait WeakTellHandler<M: Send + 'static>: Send + Sync {
     fn upgrade(&self) -> Option<Box<dyn TellHandler<M>>>;
     fn clone_boxed(&self) -> Box<dyn WeakTellHandler<M>>;
     fn as_weak_control(&self) -> &dyn WeakActorControl;  // Access lifecycle control
+    fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;  // Backs the Debug impl
 }
 ```
 
@@ -127,6 +208,7 @@ pub trait WeakAskHandler<M: Send + 'static, R: Send + 'static>: Send + Sync {
     fn upgrade(&self) -> Option<Box<dyn AskHandler<M, R>>>;
     fn clone_boxed(&self) -> Box<dyn WeakAskHandler<M, R>>;
     fn as_weak_control(&self) -> &dyn WeakActorControl;  // Access lifecycle control
+    fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;  // Backs the Debug impl
 }
 ```
 
@@ -153,8 +235,11 @@ if let Some(strong) = weak_handlers[0].upgrade() {
     strong.tell(Ping { timestamp: 3 }).await?;
 }
 
-// After actor stops, upgrade returns None
+// Once the actor has stopped, upgrade returns None, even while a strong
+// reference such as `actor_a` still exists. `stop()` returns as soon as the
+// signal is queued, so wait for the actor to stop first.
 actor_a.stop().await;
+actor_a.wait_stopped().await;
 assert!(weak_handlers[0].upgrade().is_none());
 ```
 
@@ -170,12 +255,16 @@ Control traits provide type-erased lifecycle management without requiring knowle
 pub trait ActorControl: Send + Sync {
     fn identity(&self) -> Identity;
     fn is_alive(&self) -> bool;
-    fn stop(&self) -> BoxFuture<'_, Result<()>>;
-    fn kill(&self) -> Result<()>;
+    fn stop(&self) -> BoxFuture<'_, ()>;
+    fn kill(&self);
+    fn wait_stopped(&self) -> BoxFuture<'_, ()>;
     fn downgrade(&self) -> Box<dyn WeakActorControl>;
     fn clone_boxed(&self) -> Box<dyn ActorControl>;
+    fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;  // Backs the Debug impl
 }
 ```
+
+`stop()` and `kill()` return nothing: a signal that cannot be queued means that the actor is already stopping or has stopped, which is the state the caller asked for. The future of `stop()` resolves once the signal is queued; `wait_stopped()` resolves once the actor has stopped.
 
 ### WeakActorControl
 
@@ -185,6 +274,7 @@ pub trait WeakActorControl: Send + Sync {
     fn is_alive(&self) -> bool;
     fn upgrade(&self) -> Option<Box<dyn ActorControl>>;
     fn clone_boxed(&self) -> Box<dyn WeakActorControl>;
+    fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;  // Backs the Debug impl
 }
 ```
 
@@ -203,6 +293,11 @@ let controls: Vec<Box<dyn ActorControl>> = vec![
 for control in &controls {
     println!("Actor {} alive: {}", control.identity(), control.is_alive());
     control.stop().await;
+}
+
+// `stop()` returns once the signal is queued; wait until each actor has stopped
+for control in &controls {
+    control.wait_stopped().await;
 }
 ```
 
@@ -230,11 +325,11 @@ Handler traits, Control traits support conversions via the `From` trait:
 | `&ActorWeak<T>` | `Box<dyn WeakActorControl>` | Clone reference |
 
 ```rust
-// Ownership transfer
-let handler: Box<dyn TellHandler<Msg>> = actor_ref.into();
-
 // Clone via reference (keeps original ActorRef)
 let handler: Box<dyn TellHandler<Msg>> = (&actor_ref).into();
+
+// Ownership transfer
+let handler: Box<dyn TellHandler<Msg>> = actor_ref.into();
 ```
 
 ### Strong ↔ Weak Conversion
@@ -258,12 +353,12 @@ All `Box<dyn Handler>` types implement `Clone` and `Debug` traits:
 
 ```rust
 // Clone
-let handlers: Vec<Box<dyn TellHandler<Msg>>> = vec![...];
+let handlers: Vec<Box<dyn TellHandler<Msg>>> = vec![(&actor).into()];
 let cloned = handlers.clone();
 
 // Debug
 println!("{:?}", handlers[0]);
-// Output: TellHandler { identity: actor-123, alive: true }
+// Output: TellHandler { identity: Identity { id: 1, type_name: "my_app::CounterActor" }, alive: true }
 ```
 
 ---
@@ -308,12 +403,12 @@ See [examples/handler_demo.rs](../examples/handler_demo.rs) for a complete examp
 cargo run --example handler_demo
 ```
 
+The following shorter program uses the two strong handler traits:
+
+<!-- doctest -->
+
 ```rust
-use rsactor::{
-    message_handlers, spawn, Actor, ActorRef,
-    AskHandler, TellHandler, WeakTellHandler,
-    ActorControl,
-};
+use rsactor::{message_handlers, spawn, Actor, ActorRef, AskHandler, TellHandler};
 
 struct Ping { timestamp: u64 }
 struct GetStatus;
