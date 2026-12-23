@@ -1,33 +1,62 @@
 # Actor with Timeout
 
-This example demonstrates how to handle timeouts in actor communication using `ask_with_timeout` and `tell_with_timeout`. Proper timeout handling is crucial for building resilient actor systems that can gracefully handle slow or unresponsive actors.
+`examples/actor_with_timeout.rs` calls `ask_with_timeout` and `tell_with_timeout` on an actor whose handlers take different amounts of time. This page shows that actor, then scenarios and patterns built on it that are not part of the example file, and at the end what the example itself runs. The methods themselves are described in [Timeouts](../timeouts.md).
 
 ## Overview
 
-Timeout handling addresses several important scenarios:
-- **Slow operations** that might take longer than expected
-- **Unresponsive actors** due to blocking or infinite loops
-- **Network delays** in distributed systems
-- **Resource contention** causing processing delays
-- **Graceful degradation** when services are overloaded
+A timeout bounds the caller's wait in these situations:
+
+- **Slow handlers**, including handlers that wait for a network service or a database
+- **A busy actor**, whose mailbox holds many messages ahead of the new one
+- **A full mailbox**, which makes the send itself wait
+- **Graceful degradation**, when the caller has a fallback for a late reply
 
 ## Key Methods
 
 rsActor provides timeout-enabled communication methods:
 
-```rust
-// Request with timeout - fails if no response within duration
-let result = actor_ref.ask_with_timeout(message, Duration::from_secs(5)).await;
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
 
-// Fire-and-forget with timeout - fails if message can't be sent within duration
-actor_ref.tell_with_timeout(message, Duration::from_millis(100)).await;
+#[derive(Actor)]
+struct TimeoutDemoActor;
+
+struct FastQuery(String);
+
+#[message_handlers]
+impl TimeoutDemoActor {
+    #[handler]
+    async fn handle_fast_query(&mut self, msg: FastQuery, _: &ActorRef<Self>) -> String {
+        msg.0
+    }
+}
+
+async fn example(actor_ref: ActorRef<TimeoutDemoActor>, query: FastQuery, event: FastQuery) {
+{block}
+}
+-->
+
+```rust
+// Request with timeout - fails if no reply arrives within the duration
+let reply = actor_ref.ask_with_timeout(query, Duration::from_secs(5)).await;
+
+// Fire-and-forget with timeout - fails if the mailbox stays full for the duration
+let sent = actor_ref.tell_with_timeout(event, Duration::from_millis(100)).await;
 ```
 
 ## Implementation
 
-### Actor Definition
+The actor of the example has three handlers: one that replies at once, one that takes 500 ms, and one whose delay comes with the message. The code below is that actor with shorter comments and log messages.
+
+<!-- doctest -->
 
 ```rust
+use anyhow::Result;
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
+use tracing::{debug, info};
+
 struct TimeoutDemoActor {
     name: String,
 }
@@ -42,11 +71,7 @@ impl Actor for TimeoutDemoActor {
         Ok(Self { name: args })
     }
 }
-```
 
-### Message Types with Different Response Times
-
-```rust
 // Fast response message
 struct FastQuery(String);
 
@@ -58,40 +83,33 @@ struct ConfigurableQuery {
     question: String,
     delay_ms: u64,
 }
-```
 
-### Message Handlers
-
-```rust
-impl Message<FastQuery> for TimeoutDemoActor {
-    type Reply = String;
-
-    async fn handle(&mut self, msg: FastQuery, _: &ActorRef<Self>) -> Self::Reply {
+#[message_handlers]
+impl TimeoutDemoActor {
+    #[handler]
+    async fn handle_fast_query(&mut self, msg: FastQuery, _: &ActorRef<Self>) -> String {
         debug!("{} handling a FastQuery: {}", self.name, msg.0);
         // Immediate response
         format!("Fast response to: {}", msg.0)
     }
-}
 
-impl Message<SlowQuery> for TimeoutDemoActor {
-    type Reply = String;
-
-    async fn handle(&mut self, msg: SlowQuery, _: &ActorRef<Self>) -> Self::Reply {
+    #[handler]
+    async fn handle_slow_query(&mut self, msg: SlowQuery, _: &ActorRef<Self>) -> String {
         debug!("{} handling a SlowQuery: {}", self.name, msg.0);
 
         // Simulate slow processing
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
         format!("Slow response to: {}", msg.0)
     }
-}
 
-impl Message<ConfigurableQuery> for TimeoutDemoActor {
-    type Reply = String;
-
-    async fn handle(&mut self, msg: ConfigurableQuery, _: &ActorRef<Self>) -> Self::Reply {
-        debug!("{} handling ConfigurableQuery with {}ms delay",
-               self.name, msg.delay_ms);
+    #[handler]
+    async fn handle_configurable_query(
+        &mut self,
+        msg: ConfigurableQuery,
+        _: &ActorRef<Self>,
+    ) -> String {
+        debug!("{} handling ConfigurableQuery with {}ms delay", self.name, msg.delay_ms);
 
         // Configurable delay
         tokio::time::sleep(Duration::from_millis(msg.delay_ms)).await;
@@ -103,7 +121,67 @@ impl Message<ConfigurableQuery> for TimeoutDemoActor {
 
 ## Timeout Scenarios
 
+The snippets below use an `ActorRef<TimeoutDemoActor>` named `actor_ref`. Each outcome in a comment assumes that the actor is idle when the snippet starts: a handler that is still running for an earlier query, one that timed out included, is finished first.
+
 ### 1. **Successful Fast Operation**
+
+<!-- doctest
+use anyhow::Result;
+use rsactor::{message_handlers, Actor, ActorRef, Message};
+use std::time::Duration;
+
+struct TimeoutDemoActor;
+
+impl Actor for TimeoutDemoActor {
+    type Args = ();
+    type Error = anyhow::Error;
+    type IdleEvent = ();
+
+    async fn on_start(_: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(Self)
+    }
+}
+
+struct FastQuery(String);
+struct SlowQuery(String);
+struct ConfigurableQuery {
+    question: String,
+    delay_ms: u64,
+}
+
+#[message_handlers]
+impl TimeoutDemoActor {
+    #[handler]
+    async fn handle_fast_query(&mut self, msg: FastQuery, _: &ActorRef<Self>) -> String {
+        msg.0
+    }
+
+    #[handler]
+    async fn handle_slow_query(&mut self, msg: SlowQuery, _: &ActorRef<Self>) -> String {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        msg.0
+    }
+
+    #[handler]
+    async fn handle_configurable_query(
+        &mut self,
+        msg: ConfigurableQuery,
+        _: &ActorRef<Self>,
+    ) -> String {
+        tokio::time::sleep(Duration::from_millis(msg.delay_ms)).await;
+        msg.question
+    }
+}
+
+async fn example(
+    actor_ref: ActorRef<TimeoutDemoActor>,
+    message: FastQuery,
+    timeout: Duration,
+) -> Result<()> {
+{block}
+Ok(())
+}
+-->
 
 ```rust
 // This should succeed quickly
@@ -120,9 +198,9 @@ match fast_result {
 ### 2. **Timeout on Slow Operation**
 
 ```rust
-// This will timeout because SlowQuery takes 3 seconds but we only wait 1 second
+// This times out: SlowQuery takes 500ms and the caller waits 100ms
 let slow_result = actor_ref
-    .ask_with_timeout(SlowQuery("Slow question".to_string()), Duration::from_secs(1))
+    .ask_with_timeout(SlowQuery("Slow question".to_string()), Duration::from_millis(100))
     .await;
 
 match slow_result {
@@ -130,6 +208,8 @@ match slow_result {
     Err(e) => println!("Slow query timed out: {}", e), // This will be printed
 }
 ```
+
+The timeout ends the caller's wait and nothing else. The actor still runs `handle_slow_query` to its end, and the next message waits for it.
 
 ### 3. **Configurable Timeout Testing**
 
@@ -167,6 +247,8 @@ async fn test_configurable_timeouts(actor_ref: &ActorRef<TimeoutDemoActor>) -> R
 }
 ```
 
+The third case waits longer than its own 200 ms. The second query timed out after 500 ms while its handler still had 300 ms to run, and the third query is handled only after that: about 500 ms in all, which its 1000 ms timeout covers.
+
 ## Error Handling Patterns
 
 ### 1. **Timeout vs Other Errors**
@@ -177,19 +259,21 @@ match actor_ref.ask_with_timeout(message, timeout).await {
         // Handle successful response
         println!("Received: {}", response);
     }
-    Err(rsactor::Error::Timeout { identity, duration }) => {
+    Err(rsactor::Error::Timeout { identity, timeout, .. }) => {
         // Handle timeout specifically
-        println!("Actor {} timed out after {:?}", identity, duration);
+        println!("Actor {} timed out after {:?}", identity, timeout);
         // Could implement retry logic, fallback, or circuit breaker
     }
     Err(other_error) => {
-        // Handle other errors (send failures, actor crashes, etc.)
+        // Handle other errors (the actor has stopped, the handler panicked, etc.)
         println!("Communication error: {}", other_error);
     }
 }
 ```
 
 ### 2. **Retry with Exponential Backoff**
+
+A query that timed out may still be handled, so a retry can run the handler twice. Use this pattern only for messages for which that does no harm.
 
 ```rust
 async fn retry_with_backoff<T>(
@@ -215,11 +299,14 @@ where
         }
     }
 
-    anyhow::bail!("All retry attempts failed")
+    // Reached only with `max_retries == 0`: the last attempt returns above.
+    anyhow::bail!("no attempt was made: max_retries is 0")
 }
 ```
 
 ### 3. **Circuit Breaker Pattern**
+
+A circuit breaker stops sending for a while after several failures in a row. It is plain state of the caller: ask `should_attempt()` before a send, and report the outcome with `on_success()` or `on_failure()`.
 
 ```rust
 struct CircuitBreaker {
@@ -266,12 +353,40 @@ impl CircuitBreaker {
 ## Best Practices
 
 ### 1. **Choose Appropriate Timeouts**
-- **Fast operations**: 100ms - 1s
-- **Network operations**: 5s - 30s
-- **Database queries**: 1s - 10s
-- **Heavy computations**: 30s - 5min
+
+- Start from the time the handler needs, and add the wait behind the messages queued ahead of the new one: an actor handles one message at a time.
+- Measure instead of guessing. With the `metrics` feature, rsActor reports the average and the maximum processing time of an actor's messages; see [Metrics](../guides/metrics.md).
 
 ### 2. **Graceful Degradation**
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
+
+#[derive(Actor)]
+struct UserActor;
+
+struct GetUser(u64);
+
+struct UserData {
+    user_id: u64,
+}
+
+impl UserData {
+    fn default_for_user(user_id: u64) -> Self {
+        UserData { user_id }
+    }
+}
+
+#[message_handlers]
+impl UserActor {
+    #[handler]
+    async fn handle_get_user(&mut self, msg: GetUser, _: &ActorRef<Self>) -> UserData {
+        UserData { user_id: msg.0 }
+    }
+}
+-->
+
 ```rust
 async fn get_user_data_with_fallback(
     actor_ref: &ActorRef<UserActor>,
@@ -290,38 +405,44 @@ async fn get_user_data_with_fallback(
 }
 ```
 
-### 3. **Monitoring and Metrics**
+### 3. **Monitoring**
+
+The following wrapper measures each request and logs how it ended:
+
+<!-- doctest -->
+
 ```rust
-async fn monitored_ask<T, R>(
+use rsactor::{Actor, ActorRef, Error, Message};
+use std::time::{Duration, Instant};
+
+async fn monitored_ask<T, M>(
     actor_ref: &ActorRef<T>,
-    message: impl Send + 'static,
+    message: M,
     timeout: Duration,
     operation_name: &str,
-) -> Result<R>
+) -> rsactor::Result<T::Reply>
 where
-    T: Actor + Message<impl Send + 'static, Reply = R>,
+    T: Actor + Message<M>,
+    M: Send + 'static,
+    T::Reply: Send + 'static,
 {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
 
     let result = actor_ref.ask_with_timeout(message, timeout).await;
 
-    let duration = start.elapsed();
+    let elapsed = start.elapsed();
+    let status = match &result {
+        Ok(_) => "success",
+        Err(Error::Timeout { .. }) => "timeout",
+        Err(_) => "error",
+    };
+    tracing::info!(operation = operation_name, status, ?elapsed, "actor request finished");
 
-    match &result {
-        Ok(_) => {
-            metrics::histogram!("actor_request_duration", duration, "operation" => operation_name, "status" => "success");
-        }
-        Err(rsactor::Error::Timeout { .. }) => {
-            metrics::histogram!("actor_request_duration", duration, "operation" => operation_name, "status" => "timeout");
-        }
-        Err(_) => {
-            metrics::histogram!("actor_request_duration", duration, "operation" => operation_name, "status" => "error");
-        }
-    }
-
-    result.map_err(Into::into)
+    result
 }
 ```
+
+To feed a metrics library, record `elapsed` and `status` at the place of the log line.
 
 ## Running the Example
 
@@ -329,18 +450,19 @@ where
 cargo run --example actor_with_timeout
 ```
 
-You'll see output demonstrating:
-- Fast queries completing successfully
-- Slow queries timing out
-- Different timeout scenarios
-- Error handling patterns
+The example runs five groups of calls and logs the outcome of each:
+
+- a `FastQuery` with a 100 ms timeout, which succeeds
+- a `SlowQuery` with a 100 ms timeout, which times out
+- a `SlowQuery` with a 1000 ms timeout, which succeeds
+- four `ConfigurableQuery` calls with different delays and timeouts
+- two `tell_with_timeout` calls
+
+It then stops the actor and logs the `ActorResult`.
 
 ## When to Use Timeouts
 
 - **User-facing operations** that need responsive feedback
-- **Dependent services** that might become unavailable
+- **Handlers that depend on other services**, which might become unavailable
 - **Resource-intensive operations** that could hang
-- **Network communications** subject to delays
 - **Any operation** where infinite waiting is unacceptable
-
-Proper timeout handling is essential for building robust, responsive actor systems that gracefully handle real-world operational challenges.

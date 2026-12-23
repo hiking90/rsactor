@@ -123,10 +123,3 @@ other; it is not called, so its assertions do not run.
      after `#`, an autolink (`<https://…>`), and a link written as an HTML tag.
 8. Every `.md` file under `book/src` is linked from `book/src/SUMMARY.md`.
    mdBook renders only the pages listed there and says nothing about the rest.
-
-## `pending.txt`
-
-The pages listed in `pending.txt` are skipped: no rule is checked and no block
-is compiled. They are the pages that were not converted when the harness was
-added. Remove a page from the list in the change that converts it; the file
-goes away with the last one. An entry that is not a page fails the build.

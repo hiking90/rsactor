@@ -183,6 +183,7 @@ Dead letter tracking is optimized for minimal overhead:
 | Successful message delivery (hot path) | No recording code; each send checks once whether the queue is closed |
 | Dead letter, no tracing subscriber | ~5-50 ns |
 | Dead letter, subscriber active | ~1-10 μs |
+| Dead letter, `log` feature, no `tracing` dispatcher ever set, a `log` logger installed | ~1-10 μs |
 
 ---
 

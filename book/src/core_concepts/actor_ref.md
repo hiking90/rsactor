@@ -9,7 +9,7 @@ An `ActorRef<A>` is a handle or a reference to an actor of type `A`. It is the p
 *   **Decoupling**: It decouples the sender of a message from the actor itself. Senders don't need to know the actor's internal implementation details, only the messages it accepts.
 *   **Location Transparency (Conceptual)**: While `rsActor` is currently focused on in-process actors, the `ActorRef` concept is fundamental to actor systems and can be extended to support remote actors in the future. The reference itself abstracts away the actor's actual location.
 *   **Lifecycle Management**: `ActorRef` also provides methods to manage the actor's lifecycle, such as `stop()` and `kill()`.
-*   **Identity**: Each `ActorRef` has a unique `identity()` that can be used for logging or tracking purposes.
+*   **Identity**: `identity()` returns the `Identity` of the actor, for logging or tracking purposes. It is unique to the actor, and every clone of the actor's `ActorRef` returns the same value.
 
 ### Obtaining an `ActorRef`
 

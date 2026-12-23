@@ -11,8 +11,8 @@ This guide will walk you through the core concepts, features, and usage patterns
 ## Core Features
 
 *   **Minimalist Actor System**: Focuses on core actor model primitives without unnecessary complexity.
-*   **Message Passing**: Comprehensive communication patterns (`ask`, `tell`, timeout variants, blocking versions).
-*   **Clean Lifecycle Management**: `on_start`, `on_run`, and `on_stop` hooks provide intuitive actor lifecycle control.
+*   **Message Passing**: Comprehensive communication patterns (`ask`, `tell`, timeout variants, blocking versions, an opt-in priority channel).
+*   **Clean Lifecycle Management**: `on_start`, `on_idle`, and `on_stop` hooks provide intuitive actor lifecycle control.
 *   **Graceful Termination**: Actors can be stopped gracefully or killed immediately, with differentiated cleanup via the `killed` parameter.
 *   **Rich Result Types**: `ActorResult` enum captures detailed completion states and error information.
 *   **Macro-Assisted Development**: `#[message_handlers]` and `#[derive(Actor)]` reduce boilerplate significantly.
@@ -23,4 +23,4 @@ This guide will walk you through the core concepts, features, and usage patterns
 *   **Dead Letter Tracking**: Automatic logging of undelivered messages with structured tracing.
 *   **Optional Metrics**: Per-actor performance metrics (message count, processing time) via the `metrics` feature.
 *   **Optional Tracing Instrumentation**: `#[tracing::instrument]` spans for observability via the `tracing` feature.
-*   **Minimal Constraints**: Only `Send` trait required for actor structs, enabling flexible internal state management.
+*   **Minimal Constraints**: Actor structs need `Send + 'static` and not `Sync`, enabling flexible internal state management.

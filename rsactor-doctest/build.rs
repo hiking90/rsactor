@@ -10,9 +10,6 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Pages not converted yet, one path per line. They are skipped.
-const PENDING: &str = "rsactor-doctest/pending.txt";
-
 /// The directory mdBook renders, and the page that lists its pages.
 const BOOK: &str = "book/src";
 const SUMMARY: &str = "book/src/SUMMARY.md";
@@ -26,7 +23,7 @@ fn main() {
     collect(root, "docs", false, &mut pages);
     collect(root, BOOK, true, &mut pages);
     pages.sort();
-    for watched in ["README.md", "docs", BOOK, PENDING] {
+    for watched in ["README.md", "docs", BOOK] {
         println!("cargo:rerun-if-changed={}", root.join(watched).display());
     }
 
@@ -39,13 +36,11 @@ fn main() {
     );
 
     let mut errors = Vec::new();
-    let pending = pending(root, &pages, &mut errors);
-
     let mut code = String::new();
     let mut names = BTreeSet::new();
     // The pages that the summary of the book links to.
     let mut listed = BTreeSet::new();
-    for label in pages.iter().filter(|label| !pending.contains(*label)) {
+    for label in &pages {
         let text = read(root, label);
         let in_book = label.starts_with("book/");
         let dir = label.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -222,29 +217,4 @@ fn entry(root: &Path, path: &str) -> Option<Entry> {
     } else {
         Entry::File
     })
-}
-
-/// Reads the pending list. An entry that is not a page is an error, so the
-/// list cannot keep a page that was renamed or removed.
-fn pending(root: &Path, pages: &[String], errors: &mut Vec<String>) -> BTreeSet<String> {
-    let mut pending = BTreeSet::new();
-    // The file is removed once every page is converted.
-    let Ok(text) = std::fs::read_to_string(root.join(PENDING)) else {
-        return pending;
-    };
-    for (index, line) in text.lines().enumerate() {
-        let entry = line.trim();
-        if entry.is_empty() || entry.starts_with('#') {
-            continue;
-        }
-        if !pages.iter().any(|page| page == entry) {
-            errors.push(format!("{PENDING}:{}: `{entry}` is not a page", index + 1));
-        } else if !pending.insert(entry.to_string()) {
-            errors.push(format!(
-                "{PENDING}:{}: `{entry}` is listed twice",
-                index + 1
-            ));
-        }
-    }
-    pending
 }

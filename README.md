@@ -42,7 +42,7 @@ Supports **graceful termination** (`stop()`) and **immediate termination** (`kil
 - **Compile-Time Safety**: `ActorRef<T>` ensures message handling consistency and prevents type-related runtime errors
 - **Handler Traits**: `TellHandler<M>` and `AskHandler<M, R>` enable unified management of different actor types in a single collection
 - **Actor Control Traits**: `ActorControl` and `WeakActorControl` provide type-erased lifecycle management
-- **Only `Send` Required**: Actor structs only need `Send` trait (not `Sync`), enabling interior mutability types like `std::cell::Cell`
+- **Only `Send` Required**: Actor structs need `Send + 'static` and not `Sync`, enabling interior mutability types like `std::cell::Cell`
 
 ### Observability
 - **Always-On Logging**: lifecycle errors, dead letters and handler errors are emitted through `tracing` with no feature flag; the `tracing` feature adds instrumentation spans and timing, the `log` feature forwards events to the `log` crate
@@ -56,7 +56,7 @@ Unlike broader frameworks like Actix, rsActor specializes exclusively in **local
 ### Key Advantages
 
 - **Simplicity First**: Minimal API surface with sensible defaults
-- **Type-Safe by Default**: `ActorRef<T>` rejects a message without a handler at compile time; at run time each message and reply is boxed, and the handler is called through dynamic dispatch
+- **Type-Safe by Default**: `ActorRef<T>` rejects a message without a handler at compile time; at run time each message, its handler's future and the reply of an `ask` are boxed, and the handler is called through dynamic dispatch
 - **Flexible Type Erasure**: Handler traits enable managing heterogeneous actor collections without sacrificing type safety
 - **Production-Ready Observability**: Integrated tracing and metrics support
 - **Mutex-Free Design**: No shared locks between actors - state is isolated within each actor

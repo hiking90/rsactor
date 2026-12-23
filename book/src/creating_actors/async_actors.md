@@ -2,7 +2,7 @@
 
 Actors in `rsActor` are inherently asynchronous, thanks to their integration with Tokio. However, the term "Async Actor" here refers to actors that, within their message handlers or lifecycle methods, perform operations that involve `.await`ing other asynchronous tasks. This is a common pattern for I/O-bound work or when an actor needs to coordinate with other asynchronous services.
 
-`rsActor` fully supports this: message handlers (`handle` method) and lifecycle hooks (`on_start`, `on_run`, `on_stop`) are already `async fn`.
+`rsActor` supports this directly: message handlers (`handle` method) and lifecycle hooks (`on_start`, `on_idle`, `on_stop`) can be written as `async fn`. The future each of them returns has to be `Send`.
 
 ### Example: Actor Performing Async Work in `handle`
 
@@ -11,7 +11,7 @@ Consider an actor that, upon receiving a message, needs to perform an asynchrono
 ```rust
 use rsactor::{Actor, ActorRef, Message, spawn};
 use anyhow::Result;
-use log::info;
+use tracing::info;
 use tokio::time::{sleep, Duration};
 
 #[derive(Debug)]
@@ -64,7 +64,7 @@ impl Message<PerformAsyncTaskMsg> for AsyncWorkerActor {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    env_logger::init();
+    tracing_subscriber::fmt::init();
     let (actor_ref, jh) = spawn::<AsyncWorkerActor>(101); // Spawn with worker_id 101
 
     let task1 = PerformAsyncTaskMsg { task_data: "Process Payment".to_string(), delay_ms: 100 };
@@ -94,43 +94,64 @@ In this example:
 
 Sometimes, an actor might need to initiate multiple asynchronous operations concurrently or offload work to separate Tokio tasks without blocking its own message processing loop for the entire duration of that work. This is a common pattern for achieving higher concurrency within the scope of a single actor's responsibilities.
 
-The `actor_async_worker.rs` example in the `examples/` directory demonstrates this pattern:
-- A `RequesterActor` sends tasks to a `WorkerActor`.
-- The `WorkerActor`, in its `handle` method for `ProcessTask`, uses `tokio::spawn` to launch a new asynchronous task for the actual work.
-- This allows the `WorkerActor`'s `handle` method to return quickly, making the `WorkerActor` available to process new messages while the spawned Tokio tasks run in the background.
-- The spawned tasks, upon completion, send their results back to the `RequesterActor` (or another designated actor) using messages.
+The pattern has three parts:
+- A requester actor sends a task to a worker actor, together with its own `ActorRef`.
+- The worker's handler uses `tokio::spawn` to launch a new asynchronous task for the actual work and returns. The worker is then free to take its next message while the spawned task runs.
+- The spawned task, upon completion, sends its result back to the requester (or another designated actor) as a message.
 
-**Key snippet from `examples/actor_async_worker.rs` (`WorkerActor`):**
+The worker's handler looks like this. `Requester` is an actor with a handler for `WorkCompleted`:
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
+
+#[derive(Actor)]
+struct Requester;
+
+#[derive(Actor)]
+struct Worker;
+
+struct WorkCompleted {
+    task_id: usize,
+    result: String,
+}
+
+#[message_handlers]
+impl Requester {
+    #[handler]
+    async fn handle_work_completed(&mut self, _msg: WorkCompleted, _: &ActorRef<Self>) {}
+}
+-->
 
 ```rust
-// In WorkerActor's impl Message<ProcessTask>
-async fn handle(&mut self, msg: ProcessTask, _actor_ref: &ActorRef<Self>) -> Self::Reply {
-    let task_id = msg.task_id;
-    let data = msg.data;
-    let requester = msg.requester; // ActorRef to send the result back
+struct ProcessTask {
+    task_id: usize,
+    data: String,
+    requester: ActorRef<Requester>, // where the result goes
+}
 
-    println!("WorkerActor received task {}: {}", task_id, data);
+#[message_handlers]
+impl Worker {
+    #[handler]
+    async fn handle_process_task(&mut self, msg: ProcessTask, _: &ActorRef<Self>) {
+        let ProcessTask { task_id, data, requester } = msg;
 
-    // Spawn a new Tokio task to do the processing asynchronously
-    tokio::spawn(async move {
-        // Simulate some processing time
-        let processing_time = (task_id % 3 + 1) as u64;
-        println!("Processing task {} will take {} seconds", task_id, processing_time);
-        tokio::time::sleep(Duration::from_secs(processing_time)).await;
+        // The work runs in a task of its own.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await; // stands for the work
+            let result = format!("Result of task {task_id} with data '{data}'");
 
-        let result = format!("Result of task {} ...", task_id, /* ... */);
-
-        // Send the result back to the requester
-        match requester.tell(WorkCompleted { task_id, result }).await {
-            Ok(_) => println!("Worker sent back result for task {}", task_id),
-            Err(e) => eprintln!("Failed to send result for task {}: {:?}", task_id, e),
-        }
-    });
-    // The handle method returns quickly, allowing WorkerActor to process other messages.
+            // Send the result back to the requester
+            if let Err(e) = requester.tell(WorkCompleted { task_id, result }).await {
+                eprintln!("Failed to send result for task {task_id}: {e}");
+            }
+        });
+        // The handler returns here, and the worker takes its next message.
+    }
 }
 ```
 
-This pattern is powerful for actors that manage or delegate multiple concurrent operations.
+The [Async Worker](../examples/async_worker.md) example is a complete program built this way.
 
 ### Considerations:
 

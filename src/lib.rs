@@ -37,7 +37,8 @@
 //! - **Macro for Message Handling**:
 //!   - [`message_handlers`] attribute macro with `#[handler]` method attributes for automatic message handling (recommended)
 //! - **Type Safety Features**: [`ActorRef<T>`] rejects a message without a handler at compile time; at run time
-//!   each message and reply is boxed, and the handler is called through dynamic dispatch
+//!   each message, its handler's future and the reply of an `ask` are boxed, and the handler is called through
+//!   dynamic dispatch
 //! - **Built-in Observability**: logging through the [`tracing`](https://crates.io/crates/tracing)
 //!   crate is always compiled in — lifecycle errors, dead letters and handler
 //!   errors are emitted whether or not any cargo feature is enabled:
