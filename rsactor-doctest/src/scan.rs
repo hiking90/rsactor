@@ -4,7 +4,7 @@
 //! The build script compiles this file through `#[path]`. The library compiles
 //! it only for the unit tests at the end.
 
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag, TagEnd};
 
 const SLOT: &str = "{block}";
 const INCLUDE: &str = "{{#include";
@@ -14,6 +14,7 @@ const INCLUDE: &str = "{{#include";
 pub struct Scan {
     pub doctests: Vec<Doctest>,
     pub includes: Vec<Include>,
+    pub links: Vec<Link>,
     pub requirements: Vec<Requirement>,
     pub violations: Vec<Violation>,
 }
@@ -36,6 +37,15 @@ pub struct Include {
     pub path: String,
     /// `None` for a whole file or a line range.
     pub anchor: Option<String>,
+}
+
+/// A link or an image. Whether its target exists is for the caller to check,
+/// with [`link_path`].
+#[derive(Debug, PartialEq)]
+pub struct Link {
+    pub line: usize,
+    /// The destination as written, with its fragment.
+    pub dest: String,
 }
 
 /// The version that a `toml` block asks of `rsactor`. Whether it is the
@@ -114,6 +124,26 @@ pub fn scan(text: &str, in_book: bool) -> Scan {
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
                 block = Some((range.start, info.to_string(), String::new()));
+            }
+            Event::Start(
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                }
+                | Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                },
+            ) => {
+                // `<https://…>` and `<name@host>` cannot name a file.
+                if !matches!(link_type, LinkType::Autolink | LinkType::Email) {
+                    out.links.push(Link {
+                        line: line_of(range.start),
+                        dest: dest_url.to_string(),
+                    });
+                }
             }
             Event::Text(part) => {
                 if let Some((_, _, body)) = block.as_mut() {
@@ -293,6 +323,78 @@ pub fn has_anchor(source: &str, name: &str) -> bool {
             &rest[..end] == name
         })
     })
+}
+
+/// The file that the link destination `dest` names, as a path from the
+/// repository root, for a page in the directory `dir` (itself such a path, `""`
+/// for the root).
+///
+/// `None` when there is nothing to look up: the destination has a scheme
+/// (`https:`, `mailto:`), or is only a fragment of the page itself. `Err` holds
+/// what is wrong with a destination that cannot name a file of the repository.
+pub fn link_path(dir: &str, dest: &str) -> Option<Result<String, &'static str>> {
+    let end = dest.find(['#', '?']).unwrap_or(dest.len());
+    let written = &dest[..end];
+    if written.is_empty() || has_scheme(written) {
+        return None;
+    }
+    if written.starts_with('/') {
+        return Some(Err(
+            "starts with `/`, which GitHub and mdBook resolve from different roots: write it \
+             relative to the page",
+        ));
+    }
+    let written = percent_decode(written);
+    let mut parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
+    for part in written.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Some(Err("leads out of the repository"));
+                }
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(Ok(parts.join("/")))
+}
+
+/// Whether `dest` starts with a URL scheme: a letter, then letters, digits,
+/// `+`, `-` or `.`, then `:`.
+fn has_scheme(dest: &str) -> bool {
+    let Some((scheme, _)) = dest.split_once(':') else {
+        return false;
+    };
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Replaces each `%XX` of `text` with the byte it stands for, as in
+/// `Actor%20Lifecycle.png`.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes.get(at + 1..at + 3).and_then(|hex| {
+            let hex = std::str::from_utf8(hex).ok()?;
+            u8::from_str_radix(hex, 16).ok()
+        });
+        match (bytes[at], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The name of the module that carries the doctest of the block at `line`.
@@ -877,6 +979,78 @@ rsactor = \"0.1\"
             .map(|r| (r.line, r.version.as_str()))
             .collect();
         assert_eq!(found, [(3, "0.18"), (4, "0.17"), (5, "0.16.1")]);
+    }
+
+    #[test]
+    fn links_and_images_are_collected_with_their_line() {
+        let text = "\
+See [the guide](guide.md#setup) and ![a figure](img/a%20b.png).
+
+[site](https://example.com/x.md), <https://example.com>, [top](#title),
+[ref][r].
+
+```text
+[not a link](in-code.md)
+```
+
+[r]: ../other.md
+";
+        let scan = scan(text, true);
+        assert!(scan.violations.is_empty(), "{:?}", scan.violations);
+        let found: Vec<(usize, &str)> = scan
+            .links
+            .iter()
+            .map(|l| (l.line, l.dest.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, "guide.md#setup"),
+                (1, "img/a%20b.png"),
+                (3, "https://example.com/x.md"),
+                (3, "#title"),
+                (4, "../other.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_relative_destination_becomes_a_path_from_the_root() {
+        let path = |dir, dest| link_path(dir, dest).map(|path| path.map_err(|_| ()));
+        let ok = |path: &str| Some(Ok(path.to_string()));
+
+        assert_eq!(path("docs", "FAQ.md"), ok("docs/FAQ.md"));
+        assert_eq!(path("docs", "./FAQ.md#q1"), ok("docs/FAQ.md"));
+        assert_eq!(path("docs", "../examples/"), ok("examples"));
+        assert_eq!(path("docs", "a%20b.png"), ok("docs/a b.png"));
+        assert_eq!(path("", "./docs/FAQ.md"), ok("docs/FAQ.md"));
+        assert_eq!(
+            path("book/src/guides", "../../../docs/FAQ.md"),
+            ok("docs/FAQ.md")
+        );
+        assert_eq!(path("book/src/guides", "tracing.md?x=1#y"), {
+            ok("book/src/guides/tracing.md")
+        });
+        // The root itself.
+        assert_eq!(path("docs", ".."), ok(""));
+
+        assert_eq!(path("docs", "../../outside.md"), Some(Err(())));
+        assert_eq!(path("docs", "/docs/FAQ.md"), Some(Err(())));
+    }
+
+    #[test]
+    fn a_destination_with_a_scheme_or_only_a_fragment_is_not_a_path() {
+        for dest in [
+            "https://example.com/a.md",
+            "mailto:someone@example.com",
+            "#section",
+            "",
+            "?query",
+        ] {
+            assert_eq!(link_path("docs", dest), None, "{dest}");
+        }
+        // A colon after the first `/` is part of a file name.
+        assert!(link_path("docs", "a/b:c.md").is_some());
     }
 
     #[test]

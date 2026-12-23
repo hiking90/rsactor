@@ -105,6 +105,24 @@ other; it is not called, so its assertions do not run.
    names the workspace's version as `MAJOR.MINOR`, also when the line is
    commented out. A change of the workspace version therefore changes these
    lines in the same commit.
+7. A relative link or image leads to a file that exists, with the file name
+   spelled as on disk: a link that differs only in case works on macOS and is
+   broken on the Linux host that builds the book. In `docs/` and `README.md`
+   the target may also be a directory, which GitHub shows as a listing.
+   - A link of a book page stays inside `book/src` and names a file, not a
+     directory. mdBook publishes only that directory, so a link to the rest of
+     the repository is written as a full URL.
+   - A page that the book shows through `{{#include page.md}}` has its links
+     checked a second time from the including page's directory, which is where
+     mdBook resolves them. A link of a `docs/` page therefore has to work from
+     both places, or be a full URL. The message names both pages:
+     `book/src/guides/metrics.md:1: docs/metrics.md:40: the link …`.
+   - A link that starts with `/` is an error: GitHub and mdBook resolve it
+     from different roots.
+   - Not checked: a link with a scheme (`https:`, `mailto:`), the fragment
+     after `#`, an autolink (`<https://…>`), and a link written as an HTML tag.
+8. Every `.md` file under `book/src` is linked from `book/src/SUMMARY.md`.
+   mdBook renders only the pages listed there and says nothing about the rest.
 
 ## `pending.txt`
 
