@@ -81,12 +81,20 @@ jobs:
         run: cargo audit
 
   # Build and test matrix
+  #
+  # macOS is part of the matrix only in the weekly scheduled run. Jobs for the
+  # hosted macOS runners were repeatedly cancelled after about 16 minutes
+  # without being assigned a runner, and one such job fails `CI Success` for a
+  # pull request or a push whose other jobs all passed. The workspace has no
+  # platform-conditional code or dependency of its own, so what a macOS run
+  # adds is the macOS side of its dependencies, tokio's above all. arm64 is
+  # covered on Linux by the `shutdown-race` job below.
   test:
     name: Test Suite
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         rust: [stable, beta] # MSRV testing is handled by dedicated msrv.yml workflow
         exclude:
           # Reduce matrix size by excluding some combinations

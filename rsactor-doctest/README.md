@@ -67,11 +67,19 @@ actor_ref.tell(Work).await?;
 - The line that holds only `{block}` is where the block goes. Without such a
   line the block follows the comment's code.
 - The comment's lines reach rustdoc as hidden lines (`# …`); the block itself
-  is unchanged.
+  is unchanged, with the one exception below.
 - Nothing calls a function the comment defines, so a block placed inside one is
   compiled and not run.
 - A page of the book may use rustdoc's hidden lines directly, since mdBook
   hides them. `docs/` and `README.md` may not (rule 4).
+
+### Test functions
+
+A line of a block that holds only `#[test]` or `#[tokio::test]`, with or
+without arguments, reaches rustdoc as a comment. A doctest is not built as a
+test, so rustc would remove the function below such an attribute before
+checking any of it. Without the attribute the function is compiled like any
+other; it is not called, so its assertions do not run.
 
 ## Rules
 
@@ -93,6 +101,10 @@ actor_ref.tell(Work).await?;
 5. A block with `fn main` is not placed inside a context comment's code, where
    it would compile and never run. End the context with `<!-- doctest -->`
    first, or mark the block `no_run`.
+6. In a `toml` block, a line `rsactor = "…"` or `rsactor = { version = "…" }`
+   names the workspace's version as `MAJOR.MINOR`, also when the line is
+   commented out. A change of the workspace version therefore changes these
+   lines in the same commit.
 
 ## `pending.txt`
 

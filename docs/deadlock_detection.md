@@ -19,7 +19,7 @@ rsActor provides runtime deadlock detection for `ask` cycles. When enabled, the 
 
 rsActor actors process messages sequentially in a single message loop. When an actor uses `ask` inside a handler, it awaits the target actor's reply while its own message loop is paused. If two actors `ask` each other simultaneously, both message loops stall — neither can process the incoming request because they're waiting for a reply from the other.
 
-```
+```text
 Actor A handler: actor_ref_b.ask(msg).await  ← waiting for B's reply, A's loop paused
 Actor B handler: actor_ref_a.ask(msg).await  ← waiting for A's reply, B's loop paused
 → Both actors wait forever = deadlock
@@ -27,7 +27,7 @@ Actor B handler: actor_ref_a.ask(msg).await  ← waiting for A's reply, B's loop
 
 The simplest form is a self-ask:
 
-```
+```text
 Actor A handler: actor_ref_a.ask(msg).await  ← waiting for own reply
                                                 but own loop is paused = deadlock
 ```
@@ -55,7 +55,7 @@ Add the `deadlock-detection` feature flag:
 
 ```toml
 [dependencies]
-rsactor = { version = "0.14", features = ["deadlock-detection"] }
+rsactor = { version = "0.18", features = ["deadlock-detection"] }
 ```
 
 When the feature is disabled, all detection code is removed at compile time via `#[cfg(feature = "deadlock-detection")]` — there is **zero overhead** in production builds.
@@ -125,10 +125,10 @@ For fully automatic activation, add a `build.rs` to your application crate that 
 deadlock-detection = ["rsactor/deadlock-detection"]
 
 [dependencies]
-rsactor = "0.14"
+rsactor = "0.18"
 ```
 
-```rust
+```rust,no_run
 // build.rs
 fn main() {
     // Cargo sets PROFILE to "debug" or "release"
@@ -171,12 +171,13 @@ compile_error!(
 Deadlocks are **design errors**, not recoverable runtime conditions. Following Rust's convention (like index-out-of-bounds), the framework panics with a descriptive message:
 
 ```text
-thread 'tokio-runtime-worker' panicked at 'Deadlock detected: ask cycle MyActorA(#1) -> MyActorB(#2) -> MyActorA(#1)
-This is a design error. Use `tell` to break the cycle,
-or restructure actor dependencies.'
+thread 'tokio-runtime-worker' panicked at .../src/deadlock.rs:208:9:
+Deadlock detected: ask cycle my_app::MyActorA(#1) -> my_app::MyActorB(#2) -> my_app::MyActorA(#1)
+This is a design error. Use `tell` to break the cycle, or restructure actor dependencies.
 ```
 
-The panic message includes:
+The first line is Rust's own: the thread that ran the handler, and the place in rsactor's source where the check is made, which differs between versions. The panic message includes:
+- The operation that closed the cycle (`ask`, `ask_priority`, `blocking_ask`, ...)
 - The full cycle path with actor type names and IDs
 - Guidance on how to fix the issue
 
@@ -193,18 +194,68 @@ The panic message includes:
 
 The most common fix — if one direction doesn't need a synchronous reply, use `tell`:
 
-```rust
-// Before (deadlock-prone):
-// Actor A handler
-async fn handle(&mut self, msg: Request, _: &ActorRef<Self>) -> Response {
-    let result = self.actor_b.ask(QueryB).await?;  // A waits for B
-    Response(result)
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+
+#[derive(Actor)]
+struct ActorA {
+    actor_b: ActorRef<ActorB>,
+}
+#[derive(Actor)]
+struct ActorB;
+
+struct Request {
+    data: String,
+}
+struct Response(usize);
+struct QueryB;
+struct NotifyB {
+    data: String,
 }
 
-// After (deadlock-free):
-// Actor A handler
-async fn handle(&mut self, msg: Request, _: &ActorRef<Self>) {
-    self.actor_b.tell(NotifyB { data: msg.data }).await?;  // fire-and-forget
+#[message_handlers]
+impl ActorB {
+    #[handler]
+    async fn handle_query(&mut self, _msg: QueryB, _: &ActorRef<Self>) -> usize {
+        0
+    }
+
+    #[handler]
+    async fn handle_notify(&mut self, msg: NotifyB, _: &ActorRef<Self>) {
+        let _ = msg.data;
+    }
+}
+-->
+
+```rust
+// Before (deadlock-prone): the handler of A waits for B
+#[message_handlers]
+impl ActorA {
+    #[handler]
+    async fn handle_request(
+        &mut self,
+        _msg: Request,
+        _: &ActorRef<Self>,
+    ) -> rsactor::Result<Response> {
+        let result = self.actor_b.ask(QueryB).await?; // A waits for B
+        Ok(Response(result))
+    }
+}
+```
+
+```rust
+// After (deadlock-free): the handler of A does not wait for B
+#[message_handlers]
+impl ActorA {
+    #[handler]
+    async fn handle_request(
+        &mut self,
+        msg: Request,
+        _: &ActorRef<Self>,
+    ) -> rsactor::Result<()> {
+        self.actor_b.tell(NotifyB { data: msg.data }).await?; // fire-and-forget
+        Ok(())
+    }
 }
 ```
 
@@ -212,14 +263,14 @@ async fn handle(&mut self, msg: Request, _: &ActorRef<Self>) {
 
 Introduce a mediator actor or restructure the dependency graph to eliminate cycles:
 
-```
+```text
 // Before: A ↔ B (bidirectional ask)
 // After:  A → Mediator ← B (no cycles)
 ```
 
 ### 3. Use Callbacks or Channels
 
-Pass a `oneshot::Sender` in a `tell` message instead of using `ask`:
+Pass a `oneshot::Sender` in a `tell` message instead of using `ask`, and wait for the answer outside the handler. A handler that awaits the receiver itself waits for B exactly as an `ask` does, and the detector does not see that wait.
 
 ```rust
 struct RequestWithCallback {
@@ -227,10 +278,46 @@ struct RequestWithCallback {
     reply_tx: tokio::sync::oneshot::Sender<Response>,
 }
 
-// Actor A: send request via tell with a callback channel
-let (tx, rx) = tokio::sync::oneshot::channel();
-actor_b.tell(RequestWithCallback { data, reply_tx: tx }).await?;
-let response = rx.await?;
+#[message_handlers]
+impl ActorA {
+    #[handler]
+    async fn handle_request(
+        &mut self,
+        msg: Request,
+        actor_ref: &ActorRef<Self>,
+    ) -> rsactor::Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let request = RequestWithCallback {
+            data: msg.data,
+            reply_tx: tx,
+        };
+        self.actor_b.tell(request).await?;
+
+        // A task waits for the answer and hands it to A as a message of its
+        // own, so this handler returns and A keeps processing its mailbox.
+        let actor_a = actor_ref.clone();
+        tokio::spawn(async move {
+            if let Ok(response) = rx.await {
+                let _ = actor_a.tell(response).await;
+            }
+        });
+        Ok(())
+    }
+
+    #[handler]
+    async fn handle_response(&mut self, _response: Response, _: &ActorRef<Self>) {
+        // Use the answer of B
+    }
+}
+
+#[message_handlers]
+impl ActorB {
+    // B answers through the channel, not through a reply
+    #[handler]
+    async fn handle_request(&mut self, msg: RequestWithCallback, _: &ActorRef<Self>) {
+        let _ = msg.reply_tx.send(Response(msg.data.len()));
+    }
+}
 ```
 
 ## Limitations

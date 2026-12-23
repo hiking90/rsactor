@@ -8,10 +8,10 @@ Add rsActor to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rsactor = "0.12"  # Check crates.io for the latest version
+rsactor = "0.18"  # Check crates.io for the latest version
 
-# Optional: Enable tracing support for detailed observability
-# rsactor = { version = "0.12", features = ["tracing"] }
+# Optional: add tracing spans around sends and the actor's task
+# rsactor = { version = "0.18", features = ["tracing"] }
 ```
 
 ## Your First Actor
@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 For actors that need complex initialization logic:
 
-```rust
+```rust,no_run
 use rsactor::{Actor, ActorRef, ActorWeak, SpawnOptions, message_handlers, spawn_with_options};
 use anyhow::Result;
 use futures::stream::StreamExt;
@@ -117,7 +117,7 @@ impl Actor for CounterActor {
     }
 
     // on_stop is optional - called when the actor is terminating
-    async fn on_stop(&mut self, actor_weak: &ActorWeak<Self>, killed: bool) -> Result<(), Self::Error> {
+    async fn on_stop(&mut self, _actor_weak: &ActorWeak<Self>, killed: bool) -> Result<(), Self::Error> {
         println!("Actor '{}' stopping (killed: {}), final count: {}",
                  self.name, killed, self.count);
         Ok(())
@@ -193,16 +193,42 @@ async fn main() -> Result<()> {
 - **`tell`**: Fire-and-forget messaging
 - **`ask`**: Request-reply messaging
 - **`tell_with_timeout`/`ask_with_timeout`**: Variants with timeout support
-- **`blocking_tell`/`blocking_ask`**: Blocking variants for use from any thread (no runtime context required)
+- **`blocking_tell`/`blocking_ask`**: Blocking variants for a thread that may block, such as a `spawn_blocking` thread or one outside any Tokio runtime. A thread that drives a `current_thread` runtime may not: there the call panics when it would have to wait
 
 ### Actor Termination
 
-- **`stop()`**: Graceful shutdown - processes remaining messages
+- **`stop()`**: Graceful shutdown - the actor handles the messages that were queued before the stop signal, then stops
 - **`kill()`**: Immediate termination - drops queued messages and stops. Cooperative, not preemptive: a handler that is already running finishes first (`kill()` cannot interrupt an in-flight `.await`)
+
+Both return as soon as the signal is queued. To wait until the actor has stopped, await the `JoinHandle` that `spawn` returned, or `actor_ref.wait_stopped()`.
 
 ### Type Safety
 
 rsActor provides strong compile-time type safety:
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+
+#[derive(Actor)]
+struct CounterActor {
+    count: u32,
+}
+struct IncrementMsg(u32);
+
+#[message_handlers]
+impl CounterActor {
+    #[handler]
+    async fn handle_increment(&mut self, msg: IncrementMsg, _: &ActorRef<Self>) -> u32 {
+        self.count += msg.0;
+        self.count
+    }
+}
+
+async fn example(actor_ref: ActorRef<CounterActor>) -> rsactor::Result<()> {
+{block}
+Ok(())
+}
+-->
 
 ```rust
 // This will compile - CounterActor handles IncrementMsg
@@ -223,15 +249,18 @@ let count: u32 = actor_ref.ask(IncrementMsg(5)).await?;
 
 ### Tracing Support
 
-Enable comprehensive observability:
+rsActor logs through the `tracing` crate whether or not a feature is enabled: lifecycle events, the steps of a send, dead letters and handler errors. The `tracing` feature adds spans around the send methods and the actor's task, and one `DEBUG` event per handled message with its processing time:
 
 ```toml
 [dependencies]
-rsactor = { version = "0.12", features = ["tracing"] }
+rsactor = { version = "0.18", features = ["tracing"] }
+tracing = "0.1"
 tracing-subscriber = "0.3"
 ```
 
-Initialize tracing in your application:
+Initialize a subscriber in your application to see either:
+
+<!-- doctest -->
 
 ```rust
 #[tokio::main]
@@ -247,4 +276,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-This provides detailed logs of actor lifecycle events, message handling, and performance metrics.
+See the [tracing guide](./tracing.md) for the spans and the events.

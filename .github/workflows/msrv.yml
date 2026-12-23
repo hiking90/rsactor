@@ -41,7 +41,9 @@ jobs:
     needs: extract-msrv
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS only in the monthly scheduled run: see the `test` job of
+        # rust.yml for the reason.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
 
     steps:
       - name: Checkout code

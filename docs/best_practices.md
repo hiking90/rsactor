@@ -8,6 +8,26 @@ This document outlines best practices for building robust and efficient actor-ba
 
 Each actor should have a clear, single responsibility. Avoid creating "god actors" that handle too many different concerns.
 
+<!-- doctest
+use rsactor::Actor;
+use std::collections::HashMap;
+
+// Stand-ins for the third-party types that the blocks name.
+mod sqlx {
+    pub struct Pool<T>(pub T);
+    pub struct Postgres;
+}
+mod warp {
+    pub struct Server;
+}
+mod serde_json {
+    pub struct Value;
+}
+struct Logger;
+struct MetricsCollector;
+struct UserId(u64);
+-->
+
 ```rust
 // Good: Focused actor with single responsibility
 #[derive(Actor)]
@@ -44,6 +64,53 @@ struct GenericCommand { action: String, data: serde_json::Value }
 
 Choose between `tell` (fire-and-forget) and `ask` (request-reply) based on your needs:
 
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+
+struct UserId(u64);
+struct User;
+struct LogEvent(String);
+struct UpdateCache {
+    key: String,
+    value: String,
+}
+struct GetUserById(UserId);
+struct ValidateInput(String);
+
+#[derive(Actor)]
+struct MyActor;
+
+#[message_handlers]
+impl MyActor {
+    #[handler]
+    async fn handle_log_event(&mut self, _msg: LogEvent, _: &ActorRef<Self>) {}
+
+    #[handler]
+    async fn handle_update_cache(&mut self, _msg: UpdateCache, _: &ActorRef<Self>) {}
+
+    #[handler]
+    async fn handle_get_user(&mut self, _msg: GetUserById, _: &ActorRef<Self>) -> Option<User> {
+        None
+    }
+
+    #[handler]
+    async fn handle_validate(&mut self, _msg: ValidateInput, _: &ActorRef<Self>) -> bool {
+        true
+    }
+}
+
+async fn example(
+    actor_ref: ActorRef<MyActor>,
+    key: String,
+    value: String,
+    user_id: UserId,
+    input: String,
+) -> rsactor::Result<()> {
+{block}
+Ok(())
+}
+-->
+
 ```rust
 // Use `tell` for notifications and commands that don't need responses
 actor_ref.tell(LogEvent("User logged in".to_string())).await?;
@@ -58,12 +125,46 @@ let result = actor_ref.ask(ValidateInput(input)).await?;
 
 ### 1. Proper Resource Initialization in `on_start`
 
-Use `on_start` for all resource initialization that might fail:
+Use `on_start` for all resource initialization that might fail. When it returns `Err`, the actor does not start, and its `JoinHandle` resolves to `ActorResult::Failed` with `ActorFailure::OnStart`:
+
+<!-- doctest
+use rsactor::{Actor, ActorRef};
+
+// A stand-in for the part of sqlx that the block uses.
+mod sqlx {
+    pub struct PgPool;
+    impl PgPool {
+        pub async fn connect(_url: &str) -> anyhow::Result<PgPool> {
+            Ok(PgPool)
+        }
+    }
+    pub struct Migrator;
+    impl Migrator {
+        pub async fn run(&self, _pool: &PgPool) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    macro_rules! migrate {
+        ($directory:literal) => {
+            sqlx::Migrator
+        };
+    }
+    pub(crate) use migrate;
+}
+
+struct DatabaseConfig {
+    database_url: String,
+}
+struct DatabaseActor {
+    pool: sqlx::PgPool,
+}
+-->
 
 ```rust
 impl Actor for DatabaseActor {
     type Args = DatabaseConfig;
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(config: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
         // Initialize resources that might fail
@@ -79,11 +180,39 @@ impl Actor for DatabaseActor {
 
 ### 2. Implement Proper Cleanup in `on_stop`
 
-Always clean up resources in `on_stop`, especially when dealing with external systems:
+Clean up resources in `on_stop`, especially when dealing with external systems. The hook runs after a graceful stop, after a `kill()`, and when the last `ActorRef` has been dropped. It does not run when `on_start` failed or when a handler panicked. After a panic the actor value is dropped, so cleanup that must happen then as well belongs in the actor's `Drop` impl. When `on_start` fails there is no actor value; what `on_start` had acquired until then is released by the `Drop` of those values.
+
+<!-- doctest
+use rsactor::{Actor, ActorRef, ActorWeak};
+
+struct FileProcessor {
+    temp_files: Vec<std::path::PathBuf>,
+}
+
+impl FileProcessor {
+    async fn flush_pending_writes(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    async fn close_file_handles(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    async fn cleanup_temp_files(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+-->
 
 ```rust
 impl Actor for FileProcessor {
-    // ... other methods ...
+    type Args = Self;
+    type Error = std::io::Error;
+    type IdleEvent = ();
+
+    async fn on_start(args: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(args)
+    }
 
     async fn on_stop(&mut self, _: &ActorWeak<Self>, killed: bool) -> Result<(), Self::Error> {
         if killed {
@@ -102,7 +231,26 @@ impl Actor for FileProcessor {
 
 ### 3. Use `on_idle` for Idle Processing
 
-The `on_idle` method is an idle handler driven by `Stream`s registered via `ActorRef::subscribe_idle` (typically in `on_start`). The runtime drives the streams and calls `on_idle` once per yielded event, concurrently with message processing. The idle channel is opt-in: spawn with `SpawnOptions::new().with_idle()`. Use it for background tasks such as periodic cleanup or health checks:
+The `on_idle` method is an idle handler driven by `Stream`s registered via `ActorRef::subscribe_idle` (typically in `on_start`). The runtime polls the streams while the actor waits for messages, and calls `on_idle` once per yielded event. `on_idle` and the message handlers never run at the same time, and a message that is waiting is handled before an idle event that is waiting (with `tokio` older than 1.44 there is an exception, see [FAQ](FAQ.md) Q22). The idle channel is opt-in: spawn with `SpawnOptions::new().with_idle()`. Use it for background tasks such as periodic cleanup or health checks:
+
+<!-- doctest
+use futures::StreamExt;
+use rsactor::{Actor, ActorRef, ActorWeak};
+use std::time::Duration;
+use tokio_stream::wrappers::IntervalStream;
+
+struct MyActor {}
+
+impl MyActor {
+    async fn cleanup_expired_entries(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn is_healthy(&self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+}
+-->
 
 ```rust
 // An event type that distinguishes the different idle triggers.
@@ -113,8 +261,9 @@ enum Tick {
 }
 
 impl Actor for MyActor {
+    type Args = ();
+    type Error = anyhow::Error;
     type IdleEvent = Tick;
-    // ... other associated types ...
 
     async fn on_start(_args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         // Register one stream per periodic concern; they are merged into on_idle.
@@ -136,10 +285,12 @@ impl Actor for MyActor {
             }
             Tick::HealthCheck => {
                 if !self.is_healthy().await? {
-                    // Consider stopping the actor or alerting
-                    let actor_ref = actor_weak.upgrade()
-                        .ok_or_else(|| anyhow::anyhow!("Actor reference no longer valid"))?;
-                    actor_ref.stop().await;
+                    // Stop gracefully. The signal is sent from a task: with the
+                    // actor's own mailbox full, a `stop()` awaited in this hook
+                    // would wait for room that only the end of this hook can make.
+                    if let Some(actor_ref) = actor_weak.upgrade() {
+                        tokio::spawn(async move { actor_ref.stop().await });
+                    }
                 }
             }
         }
@@ -152,9 +303,10 @@ impl Actor for MyActor {
 
 ### 1. Use Appropriate Error Types
 
-Define meaningful error types for your actors:
+Define meaningful error types for your actors. `Actor::Error` must implement `Send`, `Display` and `Debug`:
 
-```rust
+<!-- doctest-ignore: uses thiserror and sqlx, which the harness does not depend on, and shows only a part of the impl -->
+```rust,ignore
 #[derive(Debug, thiserror::Error)]
 enum DatabaseError {
     #[error("Connection failed: {0}")]
@@ -174,6 +326,34 @@ impl Actor for DatabaseActor {
 ### 2. Handle Actor Failures Gracefully
 
 Always check `ActorResult` when joining actor handles:
+
+<!-- doctest
+use rsactor::{spawn, spawn_with_mailbox_capacity, Actor, ActorFailure, ActorRef, ActorResult};
+
+macro_rules! actor_without_args {
+    ($name:ident) => {
+        struct $name;
+
+        impl Actor for $name {
+            type Args = ();
+            type Error = anyhow::Error;
+            type IdleEvent = ();
+
+            async fn on_start(_args: (), _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+                Ok($name)
+            }
+        }
+    };
+}
+actor_without_args!(MyActor);
+actor_without_args!(HighThroughputActor);
+actor_without_args!(LowThroughputActor);
+
+async fn example(args: ()) -> Result<(), Box<dyn std::error::Error>> {
+{block}
+Ok(())
+}
+-->
 
 ```rust
 let (actor_ref, join_handle) = spawn::<MyActor>(args);
@@ -223,7 +403,8 @@ let (actor_ref, join_handle) = spawn::<LowThroughputActor>(args);
 
 For actors that handle many small operations, consider batching:
 
-```rust
+<!-- doctest-ignore: uses the transaction API of sqlx, which the harness does not depend on -->
+```rust,ignore
 #[message_handlers]
 impl DatabaseActor {
     #[handler]
@@ -246,23 +427,96 @@ impl DatabaseActor {
 
 Set reasonable timeouts for operations that might hang:
 
-```rust
-// Use timeouts for operations that might fail or hang
-let result = tokio::time::timeout(
-    Duration::from_secs(30),
-    actor_ref.ask(SlowOperation)
-).await??;
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
 
-// Or use the built-in timeout methods
+struct SlowOperation;
+
+#[derive(Actor)]
+struct MyActor;
+
+#[message_handlers]
+impl MyActor {
+    #[handler]
+    async fn handle_slow_operation(&mut self, _: SlowOperation, _: &ActorRef<Self>) -> String {
+        String::new()
+    }
+}
+
+async fn example(actor_ref: ActorRef<MyActor>) -> Result<(), Box<dyn std::error::Error>> {
+{block}
+Ok(())
+}
+-->
+
+```rust
+// Use the built-in timeout methods: a timeout is reported as
+// `Error::Timeout` and recorded as a dead letter
 let result = actor_ref.ask_with_timeout(
     SlowOperation,
     Duration::from_secs(30)
 ).await?;
+
+// An outer timeout cancels the `ask` instead: the caller gets tokio's
+// `Elapsed`, and the timeout is not recorded as a dead letter
+let result = tokio::time::timeout(
+    Duration::from_secs(30),
+    actor_ref.ask(SlowOperation)
+).await??;
 ```
+
+In both cases the handler is not interrupted. A message that has reached the mailbox is still handled, and only its reply is discarded.
 
 ## Testing Strategies
 
 ### 1. Test Individual Actors in Isolation
+
+<!-- doctest
+use rsactor::{message_handlers, spawn, Actor, ActorFailure, ActorRef, ActorResult};
+use std::collections::HashMap;
+
+struct Increment;
+struct GetCount;
+struct Query {
+    sql: String,
+}
+
+#[derive(Actor)]
+struct CounterActor {
+    count: u32,
+}
+
+#[message_handlers]
+impl CounterActor {
+    #[handler]
+    async fn handle_increment(&mut self, _msg: Increment, _: &ActorRef<Self>) {
+        self.count += 1;
+    }
+
+    #[handler]
+    async fn handle_get_count(&mut self, _msg: GetCount, _: &ActorRef<Self>) -> u32 {
+        self.count
+    }
+}
+
+struct DatabaseConfig {
+    database_url: String,
+}
+
+#[derive(Debug)]
+struct DatabaseActor;
+
+impl Actor for DatabaseActor {
+    type Args = DatabaseConfig;
+    type Error = anyhow::Error;
+    type IdleEvent = ();
+
+    async fn on_start(config: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        anyhow::bail!("cannot connect to {}", config.database_url)
+    }
+}
+-->
 
 ```rust
 #[tokio::test]
@@ -297,7 +551,7 @@ async fn test_actor_initialization_failure() {
     let (_, join_handle) = spawn::<DatabaseActor>(invalid_config);
 
     match join_handle.await.unwrap() {
-        ActorResult::Failed { phase: FailurePhase::OnStart, .. } => {
+        ActorResult::Failed { failure: ActorFailure::OnStart { .. }, .. } => {
             // Expected failure
         }
         other => panic!("Expected initialization failure, got: {:?}", other),
@@ -325,14 +579,37 @@ impl MockDatabaseActor {
 
 ## Monitoring and Observability
 
-### 1. Enable Tracing in Production
+### 1. Install a Tracing Subscriber in Production
+
+rsActor reports dead letters, handler errors and lifecycle failures through the `tracing` crate, whether or not a cargo feature is enabled. An application that installs no subscriber does not see them, unless it enables rsActor's `log` feature and installs a `log` logger. The `tracing` feature adds spans around the send methods and the actor's task, and one `DEBUG` event per handled message with its processing time:
 
 ```toml
 [dependencies]
-rsactor = { version = "0.12", features = ["tracing"] }
+rsactor = { version = "0.18", features = ["tracing"] }
 ```
 
+See the [tracing guide](tracing.md) for the spans and the events.
+
 ### 2. Implement Health Checks
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef, ActorWeak};
+
+#[derive(Actor)]
+struct MyActor;
+
+impl MyActor {
+    fn is_connected(&self) -> bool {
+        true
+    }
+
+    fn queue_size(&self) -> usize {
+        0
+    }
+}
+
+struct MonitoredActor;
+-->
 
 ```rust
 struct HealthCheck;
@@ -351,9 +628,14 @@ impl MyActor {
 
 ```rust
 impl Actor for MonitoredActor {
+    type Args = Self;
+    type Error = std::convert::Infallible;
+    type IdleEvent = ();
+
     async fn on_start(args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         tracing::info!("Actor {} starting", actor_ref.identity());
         // ... initialization ...
+        Ok(args)
     }
 
     async fn on_stop(&mut self, actor_weak: &ActorWeak<Self>, killed: bool) -> Result<(), Self::Error> {
@@ -367,12 +649,44 @@ impl Actor for MonitoredActor {
 
 ### 1. Don't Share Mutable State Between Actors
 
+<!-- doctest
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+struct MyActor {
+    shared_data: Arc<Mutex<HashMap<String, String>>>,
+}
+-->
+
 ```rust
 // Bad: Sharing mutable state
-let shared_map = Arc<Mutex<HashMap<String, String>>>::new();
+let shared_map = Arc::new(Mutex::new(HashMap::<String, String>::new()));
 let actor1 = MyActor { shared_data: shared_map.clone() };
 let actor2 = MyActor { shared_data: shared_map.clone() };
+```
 
+<!-- doctest
+use rsactor::{spawn, Actor, ActorRef};
+
+#[derive(Actor)]
+struct DataActor;
+
+impl DataActor {
+    fn new() -> Self {
+        DataActor
+    }
+}
+
+struct MyActor {
+    data_actor: ActorRef<DataActor>,
+}
+
+async fn example() {
+{block}
+}
+-->
+
+```rust
 // Good: Let one actor own the state, others communicate via messages
 let (data_actor_ref, _) = spawn::<DataActor>(DataActor::new());
 let actor1 = MyActor { data_actor: data_actor_ref.clone() };
@@ -381,6 +695,47 @@ let actor2 = MyActor { data_actor: data_actor_ref.clone() };
 
 ### 2. Don't Block in Message Handlers
 
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
+
+struct SlowOperation;
+struct Request {
+    data: String,
+}
+struct Response(u32);
+struct Query;
+struct Notify {
+    data: String,
+}
+
+#[derive(Actor)]
+struct OtherActor;
+
+#[message_handlers]
+impl OtherActor {
+    #[handler]
+    async fn handle_query(&mut self, _msg: Query, _: &ActorRef<Self>) -> u32 {
+        0
+    }
+
+    #[handler]
+    async fn handle_notify(&mut self, msg: Notify, _: &ActorRef<Self>) {
+        let _ = msg.data;
+    }
+}
+
+#[derive(Actor)]
+struct MyActor {
+    other_actor: ActorRef<OtherActor>,
+}
+
+#[message_handlers]
+impl MyActor {
+{block}
+}
+-->
+
 ```rust
 // Bad: Blocking operations in handlers
 #[handler]
@@ -388,7 +743,9 @@ async fn handle_slow_operation(&mut self, _: SlowOperation, _: &ActorRef<Self>) 
     std::thread::sleep(Duration::from_secs(10)); // Blocks the entire actor!
     "done".to_string()
 }
+```
 
+```rust
 // Good: Use async operations or spawn_blocking
 #[handler]
 async fn handle_slow_operation(&mut self, _: SlowOperation, _: &ActorRef<Self>) -> String {
@@ -406,21 +763,45 @@ Circular `ask` calls between actors cause deadlocks. Use `tell` to break cycles:
 ```rust
 // Bad: Bidirectional ask (deadlock if A and B ask each other simultaneously)
 #[handler]
-async fn handle_request(&mut self, msg: Request, _: &ActorRef<Self>) -> Response {
+async fn handle_request(&mut self, _msg: Request, _: &ActorRef<Self>) -> rsactor::Result<Response> {
     let data = self.other_actor.ask(Query).await?;
-    Response(data)
+    Ok(Response(data))
 }
+```
 
+```rust
 // Good: Use tell for one direction to break the cycle
 #[handler]
-async fn handle_request(&mut self, msg: Request, _: &ActorRef<Self>) {
+async fn handle_request(&mut self, msg: Request, _: &ActorRef<Self>) -> rsactor::Result<()> {
     self.other_actor.tell(Notify { data: msg.data }).await?;
+    Ok(())
 }
 ```
 
 Enable the `deadlock-detection` feature during development to catch these cycles automatically. See the [Deadlock Detection Guide](deadlock_detection.md) for details.
 
 ### 4. Don't Ignore Actor Termination
+
+<!-- doctest
+use rsactor::{spawn, Actor, ActorRef, ActorResult};
+
+struct MyActor;
+
+impl Actor for MyActor {
+    type Args = ();
+    type Error = anyhow::Error;
+    type IdleEvent = ();
+
+    async fn on_start(_args: (), _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(MyActor)
+    }
+}
+
+async fn example(args: ()) -> Result<(), Box<dyn std::error::Error>> {
+{block}
+Ok(())
+}
+-->
 
 ```rust
 // Bad: Fire-and-forget actor creation

@@ -9,6 +9,11 @@ rsActor solves this with the `on_tell_result` hook on the `Message` trait, combi
 
 The `Message<T>` trait includes an `on_tell_result` method:
 
+<!-- doctest
+use rsactor::{Actor, ActorRef};
+use std::future::Future;
+-->
+
 ```rust
 pub trait Message<T: Send + 'static>: Actor {
     type Reply: Send + 'static;
@@ -28,7 +33,29 @@ pub trait Message<T: Send + 'static>: Actor {
 
 ## Automatic Generation with `#[handler]`
 
-When using the `#[handler]` macro, `on_tell_result` is **automatically generated** if the return type is syntactically `Result<T, E>`. The generated code logs the error at `ERROR` level as `handler returned error: …`.
+When using the `#[handler]` macro, `on_tell_result` is **automatically generated** if the return type is syntactically a `Result`: any path whose last segment is `Result`, such as `Result<T, E>`, `std::result::Result<T, E>` or `anyhow::Result<T>`. The generated code logs the error at `ERROR` level as `handler returned error: …`.
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+
+#[derive(Actor)]
+struct MyActor;
+struct DoWork;
+#[derive(Debug)]
+struct WorkError;
+
+impl std::fmt::Display for WorkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("work failed")
+    }
+}
+
+impl MyActor {
+    async fn do_work(&mut self, _msg: DoWork) -> Result<(), WorkError> {
+        Ok(())
+    }
+}
+-->
 
 ```rust
 #[message_handlers]
@@ -43,7 +70,29 @@ impl MyActor {
 }
 ```
 
-This generates:
+This generates the equivalent of:
+
+<!-- doctest
+use rsactor::{Actor, ActorRef, Message};
+
+#[derive(Actor)]
+struct MyActor;
+struct DoWork;
+#[derive(Debug)]
+struct WorkError;
+
+impl std::fmt::Display for WorkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("work failed")
+    }
+}
+
+impl MyActor {
+    async fn handle_work(&mut self, _msg: DoWork, _: &ActorRef<Self>) -> Result<(), WorkError> {
+        Ok(())
+    }
+}
+-->
 
 ```rust
 impl Message<DoWork> for MyActor {
@@ -67,12 +116,53 @@ impl Message<DoWork> for MyActor {
 
 Non-Result return types use the default no-op:
 
-```rust
-#[handler]
-async fn handle_count(&mut self, msg: GetCount, _: &ActorRef<Self>) -> u32 {
-    self.count
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef, Message};
+
+#[derive(Actor)]
+struct MyActor {
+    count: u32,
 }
-// → on_tell_result not generated, default no-op applies
+struct GetCount;
+struct Process;
+struct TryOptional;
+struct MyMsg;
+#[derive(Debug)]
+struct MyError;
+#[derive(Debug)]
+struct IgnorableError;
+type MyResult = Result<String, MyError>;
+
+impl std::fmt::Display for MyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("failed")
+    }
+}
+
+impl MyActor {
+    async fn process(&mut self, _msg: Process) -> MyResult {
+        Ok(String::new())
+    }
+
+    async fn try_optional(&mut self, _msg: TryOptional) -> Result<(), IgnorableError> {
+        Ok(())
+    }
+}
+
+fn block() {
+{block}
+}
+-->
+
+```rust
+#[message_handlers]
+impl MyActor {
+    // → on_tell_result not generated, default no-op applies
+    #[handler]
+    async fn handle_count(&mut self, _msg: GetCount, _: &ActorRef<Self>) -> u32 {
+        self.count
+    }
+}
 ```
 
 ## Type Alias: `#[handler(result)]`
@@ -146,7 +236,7 @@ impl MyActor {
 The generated `on_tell_result` passes the error to rsactor's logging function as `&dyn Display`, which requires `E: Display`.
 This is enforced implicitly — if `E` doesn't implement `Display`, the compiler emits:
 
-```
+```text
 error[E0277]: `MyError` doesn't implement `std::fmt::Display`
 ```
 
@@ -160,8 +250,9 @@ For manual `Message` trait implementations, override `on_tell_result` directly:
 impl Message<MyMsg> for MyActor {
     type Reply = Result<(), MyError>;
 
-    async fn handle(&mut self, msg: MyMsg, actor_ref: &ActorRef<Self>) -> Self::Reply {
+    async fn handle(&mut self, _msg: MyMsg, _actor_ref: &ActorRef<Self>) -> Self::Reply {
         // ...
+        Ok(())
     }
 
     fn on_tell_result(result: &Self::Reply, actor_ref: &ActorRef<Self>) {

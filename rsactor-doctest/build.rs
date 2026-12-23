@@ -25,6 +25,14 @@ fn main() {
         println!("cargo:rerun-if-changed={}", root.join(watched).display());
     }
 
+    // This package takes its version from the workspace, as `rsactor` does.
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let major_minor = format!(
+        "{}.{}",
+        std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap(),
+        std::env::var("CARGO_PKG_VERSION_MINOR").unwrap()
+    );
+
     let mut errors = Vec::new();
     let pending = pending(root, &pages, &mut errors);
 
@@ -53,6 +61,15 @@ fn main() {
                 errors.push(format!(
                     "{label}:{}: `{{{{#include {}}}}}`: {problem}",
                     include.line, include.path
+                ));
+            }
+        }
+        for requirement in found.requirements {
+            if requirement.version != major_minor {
+                errors.push(format!(
+                    "{label}:{}: `rsactor = \"{}\"`: the workspace is at {version}, so a page \
+                     asks for \"{major_minor}\"",
+                    requirement.line, requirement.version
                 ));
             }
         }

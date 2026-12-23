@@ -60,6 +60,8 @@ where
 | `Downcast` | No | Type mismatch; programming error |
 | `MailboxCapacity` | No | Configuration error |
 | `Join` | No | Task panic or cancellation |
+| `PriorityChannelNotEnabled` | No | Configuration error; the actor was spawned without `SpawnOptions::with_priority` |
+| `IdleChannelNotEnabled` | No | Configuration error; the actor was spawned without `SpawnOptions::with_idle` |
 
 > **Important:** `is_retryable()` checks only the error type, not elapsed time. Always use fresh error instances for retry decisions.
 
@@ -100,26 +102,22 @@ Dead letters are messages that could not be delivered to their intended recipien
 | Scenario | `DeadLetterReason` |
 |----------|-------------------|
 | Message sent to stopped actor | `ActorStopped` |
-| `tell_with_timeout` or `ask_with_timeout` exceeds duration | `Timeout` |
+| A send with a timeout exceeds it: `tell_with_timeout`, `ask_with_timeout`, the `*_priority` methods, and the `blocking_*` methods called with `Some(timeout)` | `Timeout` |
 | Handler panics, or the actor stops, before an `ask` is answered | `ReplyDropped` |
 | `tell` accepted into the mailbox, but the actor terminated before processing it (e.g. still queued when `kill()` runs) | `DiscardedAtShutdown` |
 
 ### Observing Dead Letters
 
-Dead letters are automatically logged via `tracing` at the `WARN` level:
+Dead letters are automatically logged via `tracing` at the `WARN` level, with the target `rsactor::dead_letter`. The default formatter of `tracing-subscriber` prints each one as a single line (the timestamp is left out here):
 
 ```text
-WARN rsactor::dead_letter: Dead letter: message could not be delivered
-    actor.id=42
-    actor.type_name="my_crate::MyActor"
-    message.type_name="my_crate::PingMessage"
-    dead_letter.reason=actor stopped
-    dead_letter.operation="tell"
+ WARN rsactor::dead_letter: Dead letter: message could not be delivered actor.id=42 actor.type_name="my_crate::MyActor" message.type_name="my_crate::PingMessage" dead_letter.reason=actor stopped dead_letter.operation="tell"
 ```
 
-To see these logs, initialize a tracing subscriber:
+To see these logs, initialize a tracing subscriber. `with_env_filter` needs the `env-filter` feature of `tracing-subscriber`; see [Setup](#setup).
 
-```rust
+<!-- doctest-ignore: with_env_filter needs the env-filter feature of tracing-subscriber, which this workspace cannot enable for the harness (see rsactor-doctest/Cargo.toml) -->
+```rust,ignore
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter("rsactor=warn")
@@ -137,6 +135,20 @@ Enable the `test-utils` feature to access dead letter counters in tests:
 [dev-dependencies]
 rsactor = { version = "0.18", features = ["test-utils"] }
 ```
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+
+#[derive(Actor)]
+struct MyActor;
+struct Ping;
+
+#[message_handlers]
+impl MyActor {
+    #[handler]
+    async fn handle_ping(&mut self, _msg: Ping, _: &ActorRef<Self>) {}
+}
+-->
 
 ```rust
 use rsactor::{spawn, dead_letter_count, reset_dead_letter_count};
@@ -180,6 +192,15 @@ The `blocking_tell` and `blocking_ask` methods now support optional timeouts for
 
 ### API Signatures
 
+<!-- doctest
+use rsactor::{Actor, Message, Result};
+use std::time::Duration;
+
+trait Signatures<T: Actor> {
+{block}
+}
+-->
+
 ```rust
 // Fire-and-forget with optional timeout
 fn blocking_tell<M>(&self, msg: M, timeout: Option<Duration>) -> Result<()>
@@ -196,6 +217,38 @@ where
 ```
 
 ### Usage Examples
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
+
+#[derive(Actor)]
+struct MyActor;
+struct MyMessage;
+struct Query;
+struct ComputeRequest;
+
+#[message_handlers]
+impl MyActor {
+    #[handler]
+    async fn handle_my_message(&mut self, _msg: MyMessage, _: &ActorRef<Self>) {}
+
+    #[handler]
+    async fn handle_query(&mut self, _msg: Query, _: &ActorRef<Self>) -> String {
+        String::new()
+    }
+
+    #[handler]
+    async fn handle_compute(&mut self, _msg: ComputeRequest, _: &ActorRef<Self>) -> u64 {
+        0
+    }
+}
+
+async fn example(actor_ref: ActorRef<MyActor>) -> Result<(), Box<dyn std::error::Error>> {
+{block}
+Ok(())
+}
+-->
 
 ```rust
 use std::time::Duration;
@@ -241,7 +294,8 @@ rsactor = "0.18"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```
 
-```rust
+<!-- doctest-ignore: with_env_filter needs the env-filter feature of tracing-subscriber, which this workspace cannot enable for the harness (see rsactor-doctest/Cargo.toml) -->
+```rust,ignore
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -266,10 +320,10 @@ fn main() {
 
 | Level | What's Logged |
 |-------|---------------|
-| `ERROR` | Lifecycle errors; an actor task ending by a panic, or dropped while its thread unwinds another panic (e.g. a runtime dropped by a panicking test) — the runtime does not recover from panics |
-| `WARN` | Dead letters, timeout events |
-| `INFO` | Actor lifecycle events |
-| `DEBUG` | Message send/receive details |
+| `ERROR` | Lifecycle errors (`on_start`, `on_idle` or `on_stop` returning `Err`); an `Err` returned by a `#[handler]` method that was reached through `tell` (see [Tell Error Logging](tell_error_logging.md)); an actor task ending by a panic, or dropped while its thread unwinds another panic (e.g. a runtime dropped by a panicking test) — the runtime does not recover from panics |
+| `WARN` | Dead letters, including sends that timed out; a `stop()` or `kill()` whose signal could not be queued; `tell_priority`, `ask_priority` or `subscribe_idle` on an actor spawned without that channel (the blocking priority methods return the error without logging) |
+| `INFO` | The signals of `stop()` and `kill()` |
+| `DEBUG` | The steps of the actor's lifecycle (start, cause of termination, end); the steps of a send; a reply that the caller no longer waits for |
 
 These events are emitted with or without the `tracing` feature. The `tracing`
 feature adds spans (`#[instrument]` and one per lifecycle hook and message)
@@ -296,8 +350,10 @@ RUST_LOG=rsactor=debug cargo run
 
 Here's a complete example demonstrating all debugging features:
 
+<!-- doctest -->
+
 ```rust
-use rsactor::{spawn, Actor, ActorRef, Error, message_handlers};
+use rsactor::{spawn, Actor, ActorRef, message_handlers};
 use std::time::Duration;
 
 #[derive(Actor)]
@@ -323,7 +379,7 @@ impl WorkerActor {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize tracing to observe dead letters
     tracing_subscriber::fmt()
-        .with_env_filter("rsactor=warn")
+        .with_max_level(tracing::Level::WARN)
         .init();
 
     let (actor_ref, handle) = spawn::<WorkerActor>(WorkerActor);

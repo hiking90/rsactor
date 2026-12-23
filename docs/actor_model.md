@@ -1,4 +1,3 @@
-<!-- filepath: /Volumes/Workspace/rust/rsactor/docs/actor_model.md -->
 # Why the Actor Model Matters
 
 ## Summary
