@@ -1,0 +1,35 @@
+[package]
+name = "rsactor-doctest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Compiles the Rust code blocks of the rsactor book, docs/ and README.md as doctests"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+readme = "README.md"
+publish = false
+
+# Everything a code block may use is a dev-dependency: doctests are compiled
+# with them, and a check of the workspace's minimal versions that first removes
+# dev-dependencies (`cargo hack --remove-dev-deps`) does not see this list.
+[dev-dependencies]
+rsactor = { path = "..", features = ["tracing", "log", "metrics", "test-utils", "deadlock-detection"] }
+tokio = { workspace = true, features = ["full"] }
+tokio-stream.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+tracing.workspace = true
+# Without the `env-filter` feature, although some pages use it: the feature
+# requires `tracing` 0.1.43, and the workspace then does not resolve with
+# `-Z direct-minimal-versions`, which holds `tracing` at the lower version
+# that `rsactor` declares as its minimum.
+tracing-subscriber.workspace = true
+rand.workspace = true
+log.workspace = true
+# For the unit tests of `src/scan.rs`, which the build script also compiles.
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[build-dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }

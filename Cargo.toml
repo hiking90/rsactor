@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "rsactor-derive", "rsactor-graph"]
+members = [".", "rsactor-derive", "rsactor-graph", "rsactor-doctest"]
 
 [workspace.package]
 version = "0.18.0"
