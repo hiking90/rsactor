@@ -267,6 +267,7 @@ rsactor = { version = "0.18", features = ["log"] }
 env_logger = "0.11"
 ```
 
+<!-- doctest-ignore: `env_logger` is not a dependency of the doctest harness -->
 ```rust,ignore
 fn main() {
     // Without `RUST_LOG`, env_logger shows only errors unless told otherwise.
@@ -319,7 +320,7 @@ cargo run --example basic --features tracing
 
 rsActor includes built-in runtime deadlock detection for `ask` cycles. When enabled, the framework maintains a wait-for graph and detects circular dependencies *before* they cause a deadlock.
 
-```
+```text
 Actor A handler: actor_ref_b.ask(msg).await  ← waiting for B's reply
 Actor B handler: actor_ref_a.ask(msg).await  ← waiting for A's reply
 → Deadlock detected! Panic with cycle path: A(#1) -> B(#2) -> A(#1)
