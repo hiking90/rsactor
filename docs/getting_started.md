@@ -240,9 +240,9 @@ let count: u32 = actor_ref.ask(IncrementMsg(5)).await?;
 
 ## Next Steps
 
-- Learn about [advanced features](./Architecture.md) like actor lifecycle management
+- Learn about [advanced features](https://github.com/hiking90/rsactor/blob/main/docs/Architecture.md) like actor lifecycle management
 - Explore [tracing support](./tracing.md) for production observability
-- Check out the [examples](../examples/) directory for more complex use cases
+- Check out the [examples](https://github.com/hiking90/rsactor/tree/main/examples) directory for more complex use cases
 - Read the [FAQ](./FAQ.md) for common questions and best practices
 
 ## Optional Features

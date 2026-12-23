@@ -1,0 +1,1 @@
+{{#include ../../../docs/metrics.md}}

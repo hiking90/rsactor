@@ -4,9 +4,7 @@
 # this list in the change that converts it.
 book/src/advanced/actor_control.md
 book/src/advanced/dead_letters.md
-book/src/advanced/deadlock_detection.md
 book/src/advanced/handler_traits.md
-book/src/advanced/metrics.md
 book/src/advanced/weak_references.md
 book/src/communicating_with_actors/ask.md
 book/src/communicating_with_actors/tell.md
@@ -18,8 +16,6 @@ book/src/creating_actors/blocking_task_actors.md
 book/src/error_handling.md
 book/src/error_handling/actor_result.md
 book/src/examples/actor_with_timeout.md
-book/src/faq.md
-book/src/getting_started.md
 book/src/macros.md
 book/src/macros/unified_macro.md
 book/src/timeouts.md

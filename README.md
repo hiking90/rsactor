@@ -347,6 +347,7 @@ Actor control traits (`ActorControl`, `WeakActorControl`) provide type-erased li
 
 ## Documentation
 
+- **[User Guide](https://hiking90.github.io/rsactor/)** - The book: concepts, the guides below and a walk-through of each example
 - **[Getting Started](./docs/getting_started.md)** - Quick start guide
 - **[Actor Model](./docs/actor_model.md)** - Actor model concepts
 - **[Architecture](./docs/Architecture.md)** - System architecture overview
@@ -355,6 +356,7 @@ Actor control traits (`ActorControl`, `WeakActorControl`) provide type-erased li
 - **[Deadlock Detection](./docs/deadlock_detection.md)** - Runtime deadlock detection for `ask` cycles
 - **[Metrics Guide](./docs/metrics.md)** - Actor performance monitoring
 - **[Tracing Guide](./docs/tracing.md)** - Detailed observability with tracing
+- **[`tell` Error Logging](./docs/tell_error_logging.md)** - How an error returned by a `tell` handler reaches the log
 - **[FAQ](./docs/FAQ.md)** - Common questions and answers
 - **[rsactor-graph](./rsactor-graph/README.md)** - Command-line tool in this repository that draws an application's actor topology (actors, messages, spawns, sends) as JSON, DOT or SVG by static analysis
 

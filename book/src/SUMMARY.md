@@ -3,7 +3,7 @@
 [Introduction](introduction.md)
 
 # User Guide
-- [Getting Started](getting_started.md)
+- [Getting Started](guides/getting_started.md)
 - [Core Concepts](core_concepts.md)
     - [What is an Actor?](core_concepts/what_is_an_actor.md)
     - [Actor References (`ActorRef`)](core_concepts/actor_ref.md)
@@ -18,6 +18,7 @@
     - [Ask (Request-Response)](communicating_with_actors/ask.md)
 - [Error Handling](error_handling.md)
     - [`ActorResult`](error_handling/actor_result.md)
+    - [`tell` Error Logging](guides/tell_error_logging.md)
 - [Timeouts](timeouts.md)
 - [Macros](macros.md)
     - [Message Handlers Macro](macros/unified_macro.md)
@@ -27,10 +28,11 @@
     - [Handler Traits](advanced/handler_traits.md)
     - [Actor Control](advanced/actor_control.md)
     - [Weak References](advanced/weak_references.md)
-    - [Metrics](advanced/metrics.md)
+    - [Metrics](guides/metrics.md)
     - [Dead Letter Tracking](advanced/dead_letters.md)
-    - [Tracing & Observability](advanced/tracing.md)
-    - [Deadlock Detection](advanced/deadlock_detection.md)
+    - [Tracing & Observability](guides/tracing.md)
+    - [Deadlock Detection](guides/deadlock_detection.md)
+    - [Debugging Guide](guides/debugging_guide.md)
 
 # Examples
 - [Examples](examples.md)
@@ -47,4 +49,5 @@
     - [Dining Philosophers](examples/dining_philosophers.md)
 
 # Reference
-- [FAQ](faq.md)
+- [Best Practices](guides/best_practices.md)
+- [FAQ](guides/FAQ.md)

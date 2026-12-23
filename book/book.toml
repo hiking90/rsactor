@@ -3,3 +3,12 @@ authors = ["Jeff Kim"]
 language = "en"
 src = "src"
 title = "rsActor User Guide"
+
+# Pages that moved when the book started to include the guides of `docs/`.
+# The target is relative to the old page.
+[output.html.redirect]
+"/getting_started.html" = "guides/getting_started.html"
+"/faq.html" = "guides/FAQ.html"
+"/advanced/metrics.html" = "../guides/metrics.html"
+"/advanced/tracing.html" = "../guides/tracing.html"
+"/advanced/deadlock_detection.html" = "../guides/deadlock_detection.html"
