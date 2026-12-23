@@ -13,422 +13,450 @@ stable interface, and changes to them are recorded.
 
 ## [Unreleased]
 
-Changes since 0.18.0, including new API and diagnostics (see Added) and the
-results of a review pass over `src/` and the derive macros. Many review
-findings were documentation contracts that disagreed with the implementation —
-this crate specifies panic conditions, deadlock-vs-stall semantics and
-dead-letter labels in rustdoc, and none of that is checked by
-`fmt`/`clippy`/`rustdoc`/tests. Every entry under BREAKING CHANGES and Added
-changes code; Changed and Fixed mix code changes with corrections to
-documentation and tests, so read each entry. Upgrade steps are in
-[Migrating from 0.18.x](#migrating-from-018x).
+## [0.18.0] - Unreleased
+
+Every entry compares this release with 0.17.x. Most breaking changes are
+reported by the compiler: the error types can now grow without another break,
+two string fields of `Error` became enums, and `#[message_handlers]` rejects
+some handler forms that 0.17.x accepted. A smaller group compiles unchanged and
+behaves differently, mostly while an actor stops.
+[Migrating from 0.17.x to 0.18.0](#migrating-from-017x-to-0180) lists the two
+groups separately. This release needs Rust 1.85.
 
 ### ⚠️ BREAKING CHANGES
 
-- **MSRV raised from 1.75 to 1.85.** `tokio` 1.54 and the `rand` 0.10
-  dev-dependency (used by the examples) both require Rust 1.85; under the old
-  MSRV the lockfile stayed on `tokio` 1.53 and `rand` 0.9. The `tokio`
-  requirement itself is unchanged (`1.22`), so downstream crates still choose
-  their own `tokio` version. Building with an older compiler fails with
-  "cannot be built because it requires rustc 1.85.0 or newer". Such a crate can
-  stay on 0.18.x; cargo picks 0.18.x on its own only when MSRV-aware resolution
-  is enabled in that crate (cargo 1.84+, with `resolver = "3"` or
-  `incompatible-rust-versions = "fallback"`).
-- **`FailurePhase` and `ActorFailure` are now `#[non_exhaustive]`.** A match in
-  a downstream crate must add a `_` arm. This lets a future release report a new
-  lifecycle phase without a breaking change. Note the attribute is applied at the
-  *enum* level only: unlike `Error`, these variants stay externally constructible
-  so downstream tests can still build an `ActorResult` by hand.
-- **`Error::Join`'s `Display` no longer embeds its own source.** It now reads
-  `Failed to join spawned task from actor Worker(#3)`; the `JoinError` (and the
-  panic message inside it) is reachable only through `source()`. A `Display` that
-  repeats its source makes chain-walking reporters print it twice. Code that
-  logged `{err}` and relied on seeing the panic text must walk the chain — see
-  the updated example on `Error::debugging_tips`.
-- **`Operation`, `Channel` and `FailurePhase` `Display` now honor format
-  specifiers.** They pad and align as expected (`{:>24}`), but a *precision*
-  now truncates (`{:.10}` renders both `BlockingAsk` and `BlockingAskPriority`
-  as `blocking_a`). Use `as_str()` where an unabridged label is required.
-- **`#[derive(Actor)]` and `#[message_handlers]` now generate absolute
-  `::rsactor::…` paths** (previously `rsactor::…`). An absolute path resolves
-  only through the extern prelude, so a crate that names rsactor through a `use`
-  alias (`use actors as rsactor;`) or reaches it only through a facade crate's
-  re-export (`use facade::rsactor;`) now fails with "could not find `rsactor`".
-  Depend on `rsactor` directly; a renamed dependency can instead add
-  `extern crate <name> as rsactor;` at the crate root.
-- **`#[message_handlers]` matches a handler's error through
-  `::core::result::Result::Err`** (previously a bare `Err`). A handler that
-  returns a user-defined enum with its own `Err` variant — an enum named
-  `Result`, or any type marked `#[handler(result)]` — compiled when the call
-  site imported that variant (`use Outcome::*;`), and now fails with E0308.
-  Return `core::result::Result`, or replace that handler's attribute with
-  `#[handler(no_log)]` (it cannot be combined with `result`); see Migrating.
-  The bare pattern could not stay: it broke handlers that return the standard
-  `Result` in a module that imports another enum's `Err` (see Fixed).
-- **`#[message_handlers]` rejects arguments.** `#[message_handlers(no_log)]` and
-  similar used to be accepted and silently ignored, so the option never took
-  effect. Put handler options on each `#[handler(...)]`.
-- **`#[message_handlers]` rejects syntax that `syn` 3 does not parse, anywhere
-  in the impl block.** The macro parses the whole block, including methods
-  without `#[handler]`, method bodies and code that a `#[cfg]` disables; the
-  arguments of macro calls are not parsed. Some syntax that `syn` 2 accepted in
-  0.18.x now fails with an "expected …" error. Known forms:
-  - On nightly, a `static` closure (`#[coroutine] static || { … }`, feature
-    `coroutines`), and a const trait impl spelled `impl const Trait for Type`
-    (feature `const_trait_impl`) on nightlies that still accept that spelling.
-  - On any toolchain, a visibility on an impl nested in a method body
-    (`pub impl Type { … }`) that a `#[cfg]` disables, and on older stable
-    compilers such as 1.85 a disabled `static` closure. When enabled, neither
-    compiled on stable in 0.18.x.
-- **`#[handler]` rejects a by-value `mut self` receiver.** It used to compile
-  for a `Copy` actor, where the generated call ran the handler on a copy of the
-  actor, so every state change was lost. It now fails with "First parameter
-  must be '&mut self'". Take `&mut self`.
-- **`#[handler]` rejects a `mut self: <type>` receiver whose type is not written
-  as `&mut …`.** 0.18.x looked only at the `mut` before `self`, so
-  `mut self: &Self`, `mut self: &&mut Self`, a type alias for `&mut Self`, a
-  parenthesized `(&mut Self)` and a `$t:ty` macro fragment compiled. They now
-  fail with "First parameter must be '&mut self'".
-- **`#[handler]` rejects method-level type and const parameters.** A handler
-  that declared one compiled in 0.18.x when the generated call could infer it,
-  for example from the third parameter in
-  `async fn handle<A: Actor>(&mut self, _: Ping, _: &ActorRef<A>)`, where `A` was
-  always the actor type itself. It now fails with "cannot have type or const
-  parameters". Lifetime parameters are not affected.
-- **`#[handler]` requires the third parameter's type path to end in
-  `ActorRef`.** 0.18.x accepted `ActorRef` as any segment, so an alias reached
-  through a module of that name (`&ActorRef::Ref<Self>`) or an associated type
-  of a trait of that name (`&<MyActor as ActorRef>::Ref`) compiled. Both now
-  fail with "Third parameter must be '&ActorRef<Self>' or
-  '&rsactor::ActorRef<Self>'".
-- **`#[handler]` rejects the `impl` keyword anywhere in the message or return
-  type.** A handler returning `impl Trait`, or a type containing it such as
-  `Option<impl Trait>`, compiled in 0.18.x on nightly with
-  `#![feature(impl_trait_in_assoc_type)]`. On any toolchain, so did a concrete
-  message or return type that is written with the keyword: a type macro given
-  it (`pick!(impl Reply)`) or an array length block containing an `impl` item.
-  They now fail with "cannot return `impl Trait`" or "cannot take `impl Trait`
-  as its message type".
+- **The minimum supported Rust version is 1.85 (was 1.75).** Cargo refuses to
+  build this release with an older compiler. `tokio` 1.54 and the `rand` 0.10
+  dev-dependency (used by the examples) both require Rust 1.85. Your crate still
+  chooses its own `tokio` version, from 1.22 on (see Changed).
+- **Each variant of `Error` is now `#[non_exhaustive]`.** A pattern that names
+  all fields of a variant needs `..`, and code outside rsActor can no longer
+  construct an `Error`. This lets a later release add a field to a variant
+  without a breaking change.
+- **`Error::Timeout.operation` and `Error::ChannelFull.channel` are enums**, the
+  new `Operation` and `Channel` (were `&'static str`). Comparing them with a
+  string literal no longer compiles. `{}` prints the same labels as in 0.17.x;
+  `{:?}` prints the variant (`Ask`) instead of the quoted label (`"ask"`).
+- **`ActorFailure` and `FailurePhase` are now `#[non_exhaustive]`.** A `match`
+  on them needs a `_` arm. This lets a later release report a new lifecycle
+  phase without a breaking change. Unlike those of `Error`, the variants can
+  still be constructed, for example by a test that builds an `ActorResult`.
+- **`Error::Join` no longer prints its cause.** `{}` now gives
+  `Failed to join spawned task from actor Worker(#3)`. In 0.17.x the text of the
+  `JoinError` followed, including the panic message, so a reporter that walks
+  the `source()` chain printed it twice. The cause is still in `source()`.
+- **`{}` of a `FailurePhase` honors width and precision.** `{:>10}` now pads and
+  `{:.5}` truncates; 0.17.x ignored both.
+- **`#[derive(Actor)]` and `#[message_handlers]` name the crate as `::rsactor`**
+  (was `rsactor`). That path resolves only through the extern prelude. A crate
+  that has the name from a `use` alias (`use actors as rsactor;`) or from the
+  re-export of a facade crate (`use facade::rsactor;`) now fails with E0433
+  (`rsactor` not found).
+- **`#[message_handlers]` takes no arguments, and a method takes `#[handler]`
+  only once.** 0.17.x ignored the arguments of `#[message_handlers(no_log)]` and
+  every `#[handler(...)]` after the first, so such an option never took effect.
+  Both are now errors.
+- **`#[handler]` rejects method signatures that compiled in 0.17.x:**
+  - A receiver other than `&mut self` or `self: &mut Self`. By-value `mut self`
+    compiled for a `Copy` actor and ran the handler on a copy, so every state
+    change was lost. `mut self: <type>` compiled with a type that is not written
+    as `&mut …`: `&Self`, `&&mut Self`, an alias for `&mut Self`, a parenthesized
+    `(&mut Self)` or a `$t:ty` macro fragment. (`self: &mut Self`, which 0.17.x
+    rejected, is now accepted.)
+  - A type or const parameter on the method, as in
+    `async fn handle<A: Actor>(&mut self, _: Ping, _: &ActorRef<A>)`. Lifetime
+    parameters are still accepted.
+  - A third parameter whose type path does not end in `ActorRef`: an alias
+    reached through a module of that name (`&ActorRef::Ref<Self>`) or an
+    associated type of a trait of that name.
+  - The keyword `impl` anywhere in the message or return type. This concerns
+    `impl Trait` on nightly with `#![feature(impl_trait_in_assoc_type)]`, and on
+    any toolchain a concrete type written with the keyword, such as a type macro
+    call `pick!(impl Reply)`.
 - **`#[message_handlers]` copies a handler's `where` predicates onto the
-  generated `impl Message<_>`** (see Fixed). 0.18.x left them on the method, so
-  a predicate that breaks the impl compiled. Known cases: a predicate that
-  requires the impl being generated (`where Self: Message<Ping>` on the `Ping`
-  handler, or two handlers that each require the other's message) now fails
-  with E0275; and `where Vec<T>: IntoIterator` on a handler that returns
-  `Option<<Vec<T> as IntoIterator>::Item>` now fails with E0277, because the
-  compiler no longer resolves `Item` to `T` in the impl. Lints on the copied
-  predicates are also reported on the impl, where lint attributes on the method
-  or the impl block do not apply; see Migrating.
+  generated `impl Message<_>`** (see Fixed). A predicate that the impl cannot
+  satisfy compiled in 0.17.x and now fails: `where Self: Message<Ping>` on the
+  `Ping` handler with E0275, and `where Vec<T>: IntoIterator` on a handler that
+  returns `Option<<Vec<T> as IntoIterator>::Item>` with E0277. Lints on the
+  predicates are now reported on the impl as well.
 - **`#[message_handlers]` copies a handler's `#[cfg(...)]` onto the generated
-  `impl Message<_>`** (see Fixed). 0.18.x generated the impl unconditionally, so
-  with the cfg off it called any other method of the same name. A handler
-  written as two cfg variants with `#[handler]` on only one of them therefore
-  compiled in both configurations. The impl is now absent when the marked
-  variant is disabled, and sending the message fails with E0277 ("the trait
-  bound `MyActor: Message<_>` is not satisfied").
+  `impl Message<_>`** (see Fixed). 0.17.x always generated the impl, and with
+  the cfg off it called any other method of the same name. A handler written as
+  two cfg variants with `#[handler]` on only one of them therefore compiled in
+  both configurations. With the marked variant disabled there is now no impl,
+  and sending the message fails with E0277.
+- **`#[message_handlers]` matches a handler's error as
+  `::core::result::Result::Err`** (was a bare `Err`). A handler that returns an
+  enum of your own with an `Err` variant, either an enum named `Result` or any
+  type marked `#[handler(result)]`, compiled if that variant was imported
+  (`use Outcome::*;`) and now fails with E0308. The bare pattern broke handlers
+  that return the standard `Result` next to such an import (see Fixed).
+- **`#[message_handlers]` rejects syntax that `syn` 3 does not parse, anywhere
+  in the impl block.** That includes methods without `#[handler]` and code that
+  a `#[cfg]` disables, but not the arguments of macro calls. The error starts
+  with "expected". Known forms that compiled in 0.17.x:
+  - on nightly, a `static` closure (`#[coroutine] static || { … }`), and a const
+    trait impl spelled `impl const Trait for Type` where the compiler still
+    accepts that spelling;
+  - on stable, a disabled `pub impl Type { … }` inside a method body, and with
+    older compilers such as 1.85 a disabled `static` closure.
 - **`ActorRef::drop_priority_sender_for_test` is removed** (`test-utils`
-  feature). It dropped one channel sender of a single `ActorRef`. An `ActorRef`
-  no longer owns its senders individually — all references to an actor share
-  one set (see Changed) — so the state the hook produced no longer exists.
-  Delete tests that depended on it.
+  feature). It dropped one channel sender of a single `ActorRef`. All references
+  to an actor now share one set of senders (see Changed), so the state that it
+  produced no longer exists.
 
 ### Added
 
-- **`log` feature** — forwards the `log` records tracing produces for its
-  events and spans to the [`log`](https://crates.io/crates/log) crate; which
-  records, under which targets and levels, follows tracing's
+- **`log` feature.** It forwards the `tracing` events and spans to the
+  [`log`](https://crates.io/crates/log) crate, for applications that use `log`
+  and install no `tracing` subscriber. In 0.17.x such an application saw no
+  record of a failed `on_start`, a dead letter or a handler error unless another
+  crate enabled `tracing/log`. The feature enables exactly that, and Cargo
+  unifies it across the build, so new records from your other dependencies can
+  appear as well. Forwarding ends when a `tracing` subscriber is first set.
+  Targets and levels follow tracing's
   [Emitting `log` Records](https://docs.rs/tracing/0.1/tracing/#emitting-log-records).
-  Applications built on `log` and `env_logger` that install no `tracing`
-  subscriber previously saw none of the
-  crate's diagnostics: an actor could fail its `on_start`, drop messages to dead
-  letters, or return a handler error, and leave no record anywhere. The feature
-  enables tracing's own `log` bridge (`tracing/log`, not `log-always`), and
-  Cargo unifies that feature across the build, so the bridge applies to every
-  crate that uses `tracing` — the application and its other dependencies as
-  well as rsActor. A `log`-based application that enables it can therefore
-  receive new records from unrelated crates at the levels its logger admits. A
-  record is emitted only until a `tracing` dispatcher (global or scoped) is
-  first set in the process, so an application that later installs a subscriber
-  is never fed both forms of the same event.
-- **`Actor::MAILBOX_CAPACITY`** — an associated constant
-  (`Option<usize>`, default `None`) that lets an actor type declare its own
-  mailbox capacity. The capacity that suits an actor follows from its message
-  profile, which is a property of the actor rather than of the call site that
-  spawns it; until now the only places to put it were a `spawn` argument and
-  the process-wide `set_default_mailbox_capacity`, both away from the actor
-  definition. Resolution order, first match wins: `SpawnOptions::mailbox_capacity`
-  / `spawn_with_mailbox_capacity`, then `Actor::MAILBOX_CAPACITY`, then
-  `set_default_mailbox_capacity`, then `DEFAULT_MAILBOX_CAPACITY`. `None` is
-  distinct from `Some(32)`: only the former defers to the process-wide default.
-  `Some(0)` panics at spawn, naming the constant. Adding a defaulted associated
-  const is not a breaking change for existing `Actor` impls or for
-  `#[derive(Actor)]`.
-- **`FailurePhase::as_str()`** — the stable label, replacing the previous
-  delegation to the derived `Debug` as the single source of truth.
-- **An `error!` record naming the actor when its task ends during a panic
-  unwind** — in `on_start`, a message handler, `on_idle` or `on_stop`. The
-  standard panic hook prints the thread and source location but not the actor,
-  and bypasses `tracing`, so an application that drops the `JoinHandle` had no
-  record of which actor ended. Panics are still not caught: the `JoinHandle`
-  resolves to `Err(JoinError)` as before. The record is emitted under its own
-  `catch_unwind`, so a subscriber that panics on it neither skips the
-  dead-letter drain nor aborts the process. Task cancellation emits nothing,
-  unless the thread dropping the task is itself unwinding — e.g. a
-  current-thread runtime (the `#[tokio::test]` default) dropped by a panicking
-  test, in which case every live actor task on that runtime, polled or not,
-  emits the record. A multi-thread runtime drops its tasks on its worker
-  threads, which are not unwinding, so no record is emitted there.
-- **`DeadLetterReason::RuntimeUnavailable`** — recorded when a `blocking_*`
-  call outside a multi-thread runtime cannot spawn its dedicated thread or
-  build the temporary runtime on it. The message was dropped before reaching
-  the mailbox and the caller got `Error::Runtime`, but until now no dead letter
-  was recorded, so the loss was missing from the `tracing` dead-letter event and
-  `dead_letter_count()`. A worker-thread panic is still not recorded, because
-  the message may already have been admitted. `DeadLetterReason` is
-  `#[non_exhaustive]`, so the new variant does not break existing matches.
+- **`Actor::MAILBOX_CAPACITY`.** With this associated constant (`Option<usize>`,
+  default `None`) an actor type declares its own mailbox capacity. The first of
+  these that is set applies: `SpawnOptions::mailbox_capacity` or
+  `spawn_with_mailbox_capacity`, `Actor::MAILBOX_CAPACITY`,
+  `set_default_mailbox_capacity`, `DEFAULT_MAILBOX_CAPACITY`. `Some(0)` panics at
+  spawn. Existing `Actor` impls and `#[derive(Actor)]` need no change.
+- **`Operation` and `Channel`**, the enums behind `Error::Timeout.operation` and
+  `Error::ChannelFull.channel` (see BREAKING CHANGES). Both are
+  `#[non_exhaustive]`, have a `const fn as_str()`, and implement `Display`,
+  `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq` and `Hash`.
+- **`FailurePhase::as_str()`** returns the label of a phase.
+- **`ActorResult::into_parts()`** returns `(Option<T>, Option<T::Error>)`, like
+  the conversion with `From`, which still works.
+- **An ERROR record names the actor whose task ends in a panic**, in `on_start`,
+  a message handler, `on_idle` or `on_stop`. The standard panic hook prints only
+  the thread and the source location, so an application that drops the
+  `JoinHandle` could not tell which actor had ended. The panic is still not
+  caught, and the `JoinHandle` resolves to `Err(JoinError)` as before. A live
+  actor also emits the record when a panicking thread drops its current-thread
+  runtime, as a failing `#[tokio::test]` does.
+- **`DeadLetterReason::RuntimeUnavailable`** is recorded when a `blocking_*` call
+  outside a multi-thread runtime cannot start its thread or its temporary
+  runtime. The call returns `Error::Runtime`, as in 0.17.x, where the lost
+  message left no dead letter.
+- **`rsactor-graph`**, a command-line tool in this repository that draws the
+  topology of an rsActor application from its source: the actor types, the
+  messages they handle, and who holds, spawns and sends to whom, as JSON, DOT or
+  SVG. It is not published on crates.io; `cargo install --path rsactor-graph`
+  installs it from a checkout. See `rsactor-graph/README.md`.
 
 ### Changed
 
-- **Release binaries are smaller: the mailbox and the actor references are no
-  longer generic over the actor type.** The channels were
-  `mpsc::Sender<MailboxMessage<T>>`, so tokio's channel code and the drop code
-  of every reference were compiled once per actor type, and the body of `tell`
-  and `ask` once per actor and message type. The channel code and the drop code
-  of references and mailbox envelopes no longer depend on the actor type, and
-  the shared body of `tell` and `ask` is now compiled at most once per codegen
-  unit that uses it; the boxed message (its handler call and its drop code) and
-  the `*_with_timeout`, priority and `blocking_*` methods are still instantiated
-  per actor and message type. `T` remains on `ActorRef<T>` and
-  `ActorWeak<T>` as a type-level marker, and the public API is unchanged apart
-  from the removal listed under BREAKING CHANGES. Measured on a program with 20
-  actor types and 100 message types (macOS arm64, rustc 1.99):
+- **Release binaries are smaller.** The channel code and the shared part of
+  `tell` and `ask` are no longer compiled again for every actor and message type.
+  `ActorRef<T>` and `ActorWeak<T>` keep their type parameter. Measured on two
+  programs with 20 actor types and 100 message types each (macOS arm64, rustc
+  1.99, `tokio` 1.54.2):
 
-  | profile | before | after |
-  |---|---|---|
-  | `release` + `strip = true` | 4.12 MB | 1.90 MB |
-  | + `lto = "fat"`, `codegen-units = 1` | 1.55 MB | 1.08 MB |
+  | actors hold | profile | 0.17.0 | 0.18.0 |
+  |---|---|---|---|
+  | one integer | `release` + `strip = true` | 4.17 MB | 1.93 MB |
+  | one integer | + `lto = "fat"`, `codegen-units = 1` | 1.56 MB | 1.13 MB |
+  | collections of a type of their own | `release` + `strip = true` | 4.37 MB | 2.43 MB |
+  | collections of a type of their own | + `lto = "fat"`, `codegen-units = 1` | 1.69 MB | 1.21 MB |
 
-  Consequences:
-  - `ActorRef<T>` is one pointer (was 56 bytes on 64-bit targets) and a clone
-    is one reference-count increment. On an Apple M4 with a current-thread
-    runtime, `tell` went from 108 ns to 92 ns and `ask` from 286 ns to 271 ns.
-    These figures and the sizes above include the check that every send now
-    makes against a racing shutdown (see Fixed).
-  - Each handled message adds one `TypeId` comparison on the actor type, and
-    `subscribe_idle` adds one heap allocation per call. Neither is reachable
-    as an error from user code.
-  - Auto traits are unchanged: both reference types are `Send + Sync + Unpin`
-    for every actor type, and also `UnwindSafe + RefUnwindSafe` with `tokio`
-    1.40 or newer.
+- **`ActorRef<T>` is one pointer** (was 56 bytes on 64-bit targets, 64 with the
+  `metrics` feature), and a clone increments one reference count. With `metrics`,
+  handling a message takes one atomic increment and decrement less.
 - **`ActorWeak::upgrade` returns a reference with the channels requested at
-  spawn.** All strong references share one set of senders and release it
-  together, so `upgrade()` either fails (no strong reference left, or the actor
-  stopped) or returns an `ActorRef` whose `has_priority_channel()` and
-  `has_idle_channel()` match `SpawnOptions`. Previously an upgraded
-  reference could lack the priority or idle channel while the actor was alive:
-  when `upgrade()` raced with the drop of the last strong reference on another
-  thread, or through the removed test hook.
-- `rsactor-derive` now depends on `syn` 3 (was 2). The upgrade itself does not
-  change which `#[handler]` receivers are accepted; the receiver changes since
-  0.18.0 are listed separately. It does reject some syntax inside a
-  `#[message_handlers]` block; see BREAKING CHANGES. Builds of rsactor already
-  compiled `syn` 3 through `futures-macro`, and still compile `syn` 2 through
-  `tracing-attributes`.
-- **The process-wide default mailbox capacity is now read when the actor is
-  spawned, not when `SpawnOptions` is constructed.** Resolution moved into
-  `spawn_with_options`, which is the first point where the actor type — and so
-  `Actor::MAILBOX_CAPACITY` — is known. One sequence observes the difference:
-  building a `SpawnOptions` *before* calling `set_default_mailbox_capacity` and
-  spawning with it afterwards used to use the old default and now uses the new
-  one. Code that installs the default during startup, before any spawn, is
-  unaffected. `SpawnOptions`'s `Debug` output now shows the unresolved
-  `mailbox_capacity` — `None` unless set on the options, `Some(64)` after
-  `.mailbox_capacity(64)` — instead of a number; the resolved capacity is known
-  only at spawn.
-- `Cargo.toml` now sets `exclude`, so developer tooling and working notes
-  (`plan/`, `plans/`, `book/`, `skills/`, `.github/`, `.claude/`, `.vscode/`)
-  no longer ship in the published `.crate`.
-- The dead-letter recorder takes a typed `Operation` instead of a `&'static str`,
-  so the emitted label and `Error::Timeout`'s operation can no longer drift.
-  Internal only — `record` is `pub(crate)`.
-- With the `metrics` feature, the message loop records each processed message
-  through its own handle to the actor's metrics collector instead of cloning
-  the envelope's `Arc` first, removing one atomic increment and decrement per
-  message. Recorded values are unchanged.
-- `#[handler]` receiver validation now checks the receiver's type, so `self:
-  &mut Self` is accepted. The receivers it newly rejects are listed under
-  BREAKING CHANGES.
-- `#[handler]` signature errors now point at the offending token instead of the
-  `#[message_handlers]` line: a `&mut ActorRef<_>` third parameter, a
-  method-level type or const parameter, and `impl Trait` in the message or
-  return type are rejected by the macro. Most of these inputs already failed to
-  compile, with a less specific error; the ones that compiled in 0.18.x are
-  listed under BREAKING CHANGES.
-- The `tokio` requirement now states its actual minimum, `1.22`
-  (`Handle::runtime_flavor`, `Semaphore::MAX_PERMITS`). It read `"1"`, so a
-  lockfile pinned to tokio 1.21 or older satisfied it and then failed to
+  spawn.** In 0.17.x a reference upgraded while another thread dropped the last
+  `ActorRef` could lack the priority or the idle channel although the actor was
+  alive. `upgrade()` now returns either `None` or an `ActorRef` whose
+  `has_priority_channel()` and `has_idle_channel()` match `SpawnOptions`.
+- **The process-wide default mailbox capacity is read when the actor is
+  spawned**, not when `SpawnOptions` is constructed. A `SpawnOptions` built before
+  the call of `set_default_mailbox_capacity` and used after it now gets the new
+  default. Its `Debug` output shows `mailbox_capacity: None` until a capacity is
+  set on the options.
+- **`ActorRef<T>` and `ActorWeak<T>` implement `Debug` for every actor type**, not
+  only for those that implement `Debug` themselves. The output for `ActorWeak`
+  prints `inner: (Weak)` in place of its channel fields, so it no longer shows
+  whether the actor has a priority or an idle channel.
+- **Some message texts and one log target changed:**
+  - `Error::Runtime` reads "Blocking call to actor X failed: …" (was "Runtime
+    error in actor X: …"). The error comes from the thread or the runtime made
+    for the call; X is the actor that the call was addressed to.
+  - The `Error::Send` that `subscribe_idle` returns for a closed channel reads
+    "Idle subscribe channel closed (actor has stopped or is stopping)" (was
+    "(actor is no longer alive)"), because the channel closes before `on_stop`
+    runs.
+  - The DEBUG record "dropped N idle subscription(s) queued at shutdown" has the
+    target `rsactor::mailbox` (was `rsactor::actor`).
+- **`Error::debugging_tips()` returns different tips for six variants.** `Timeout`
+  distinguishes a `tell`, whose message was not admitted, from an `ask`, whose
+  message may still be processed, so that only idempotent messages should be
+  retried. `Send` no longer claims that the actor has terminated. `Receive` names
+  a stop or `kill()` before the message was processed, `Join` names `abort()`,
+  `Downcast` names a bug in rsActor instead of one in your handler, and
+  `MailboxCapacity` states both bounds.
+- **`#[handler]` signature errors point at the offending token** instead of the
+  `#[message_handlers]` line. This applies to a `&mut ActorRef<_>` third
+  parameter, a type or const parameter on the method, and `impl Trait` in the
+  message or return type.
+- **The `tokio` requirement is `1.22`** (was `1`). 0.17.x also needs that version,
+  but a lockfile with an older one satisfied the requirement and then failed to
   compile.
-- `Error::debugging_tips()` returns different tips for two variants. A
-  tell-family `Timeout` (`Tell`, `TellPriority`, `BlockingTell`,
-  `BlockingTellPriority`) now says the message was not admitted, instead of
-  the ask-oriented tips; an ask-family `Timeout` adds that the message may
-  still be processed after the timeout, so retry only idempotent messages.
-  `MailboxCapacity` states both bounds (greater than 0, at most
-  `Semaphore::MAX_PERMITS`) and points to `Actor::MAILBOX_CAPACITY`.
+- **`rsactor-derive` depends on `syn` 3** (was 2). The current releases of
+  `tokio-macros`, `futures-macro` and `tracing-attributes` use `syn` 3 too, so a
+  newly resolved build no longer compiles `syn` 2 for rsActor. For the syntax
+  that `syn` 3 rejects, see BREAKING CHANGES.
+- The published crate no longer contains `book/`, `skills/`, `.github/` and
+  `.vscode/`.
 
 ### Fixed
 
+**Stopping an actor:**
+
 - **A send racing the actor's shutdown could leak its message, and an `ask`
-  could wait forever.** A sender thread preempted between acquiring its mailbox
-  slot and storing the message could store it after the actor had drained the
-  mailbox and stopped. Nothing was left to discard that message, so it was
-  leaked together with the actor's channels, and `ask` or
-  `blocking_ask(msg, None)` never returned; the `ask` variants with a timeout
-  waited for the whole timeout. This needs a sender on another thread than the
-  actor. It affected every send method, `stop` and `subscribe_idle`. The sending
+  could wait forever.** If a sender on another thread had taken a mailbox slot
+  but stored its message only after the actor had emptied the mailbox and
+  stopped, nothing discarded that message. `ask` and `blocking_ask(msg, None)`
+  then never returned, and the `ask` variants with a timeout waited for all of
+  it. This affected every send method, `stop` and `subscribe_idle`. The sending
   call now discards such a message itself: a `tell` returns `Ok` and records a
   `DiscardedAtShutdown` dead letter, like any message accepted but not
   processed, and an `ask` returns `Error::Receive` and records `ReplyDropped`.
 - **`kill()` could go unnoticed while other threads kept calling
-  `subscribe_idle`.** After `on_start`, and before its message loop, the actor
-  installed queued streams until the idle-subscribe queue was empty.
-  Subscribers that refilled the queue as fast as it was emptied kept the actor
-  in that step, where it neither looked for `kill()` nor yielded to the runtime,
-  so other tasks on the same worker thread waited too. The streams are now
-  installed by the message loop, which looks for `kill()` before each one.
-  Streams subscribed during `on_start` are still installed before the first
-  regular message and the first idle event. Present since 0.16.0.
-- **`#[derive(Actor)]` tripped `clippy::unused_async_trait_impl`** (pedantic,
-  added in Rust 1.98) in every crate that derives with pedantic lints on. The
-  generated `on_start` was an `async fn` with nothing to await, and the warning
-  landed on the user's `#[derive(Actor)]`, where no source change could clear
-  it. `on_start` now returns `core::future::ready(Ok(args))` from a plain `fn`;
-  the actor sees the same result, and the documented "equivalent to" impl shows
-  the new form. An `#[expect]` of that lint can become unfulfilled; see
-  [Migrating from 0.18.x](#migrating-from-018x).
-- **`#[message_handlers]` left `clippy::unused_async` (pedantic) unfixable on
-  handlers that await nothing.** A handler must be an `async fn`, so the lint
-  could only be silenced by hand. The macro now adds
-  `#[cfg_attr(clippy, allow(clippy::unused_async))]` to a `#[handler]` method
-  whose body contains no `await`; other methods in the block keep the lint and
-  a plain `rustc` build never sees the attribute. Under clippy the added `allow`
-  leaves an `#[expect(clippy::unused_async)]` unfulfilled and conflicts with
-  `forbid`: a crate with `#![forbid(clippy::unused_async)]` gets E0453 on such a
-  handler, also when the handler awaits only inside a macro call and got no lint
-  error before. See [Migrating from 0.18.x](#migrating-from-018x).
+  `subscribe_idle`.** Between `on_start` and its message loop the actor installed
+  queued streams until the queue was empty, and neither looked for `kill()` nor
+  yielded to the runtime meanwhile. The message loop now installs the streams and
+  looks for `kill()` before each one. Streams subscribed during `on_start` are
+  still installed before the first regular message and the first idle event.
+  Present since 0.16.0.
+- **An idle stream that is always ready kept the actor from yielding.** With such
+  a stream and an `on_idle` that awaits nothing, no other task ran on the same
+  worker thread; on a current-thread runtime that includes the task that would
+  call `kill()`. With `tokio` older than 1.44 the actor also stopped looking at
+  `kill()` and at its mailbox once its cooperative budget was used up. The actor
+  now yields after every 256 idle events. With such a `tokio`, up to 256 idle
+  events can still run ahead of a `kill()` and of waiting messages. Present since
+  0.16.0.
+- **`kill()` could be lost if a `stop()`, or the drop of the last `ActorRef`,
+  followed it at once.** The actor could see the second one first. It then
+  processed the priority messages in its queue, passed `killed = false` to
+  `on_stop` and reported `killed: false`. The same could happen to a `kill()`
+  followed by a `stop()` if another thread was inside `kill()` at that moment.
+  The `kill()` now takes effect in both cases.
+- **A panic in the `Drop` of a leftover message or of an idle stream cut the
+  shutdown short:**
+  - The actor (or the `on_start` error) was leaked, so its own `Drop` did not
+    run. A `tracing` subscriber that panics on a dead-letter record had the same
+    effect.
+  - Messages queued behind the panicking one got no dead letter, and other idle
+    streams were leaked with the `ActorRef`s and channel ends that they owned.
+  - A second such panic aborted the process. So did one in the `Drop` of a
+    stream, of the actor or of a lifecycle error while the actor task was already
+    unwinding.
 
-  Not covered: `clippy::unused_async_trait_impl` (Rust 1.98+) also reports
-  these inherent methods, which is a clippy false positive
-  ([rust-clippy#17772](https://github.com/rust-lang/rust-clippy/issues/17772)).
-  The macro cannot name that lint without making clippy older than 1.98 warn
-  about an unknown lint, so until clippy is fixed add
-  `#![allow(clippy::unused_async_trait_impl)]` to the crate.
-- **The `tracing` feature's documentation contradicted its implementation.**
-  The crate docs and README described it as the switch that turns logging on,
-  while `Cargo.toml` and `Message::on_tell_result` stated the opposite: the
-  `tracing` *crate* is a required dependency and always logs, and the *feature*
-  only adds `#[tracing::instrument]` spans and the per-message timing they
-  report. The docs now say so, and the logging and instrumentation sections are
-  separate.
-- **`ask` / `ask_with_timeout` documented no self-ask hazard at all**, while
-  every sibling API did. A self-`ask` deadlocks even on an empty mailbox (the
-  runtime loop that would produce the reply is parked awaiting the caller), and
-  panics under `deadlock-detection` — neither was documented. `ask_with_timeout`
-  is a bounded stall rather than a deadlock, and it can panic on a runtime built
-  without a time driver; both are now stated.
-- **`blocking_ask` and `blocking_ask_priority` rendered their `# Panics` twice**,
-  with the two copies contradicting each other, and one copy claimed
-  `blocking_ask(msg, None)` panics on a timerless runtime (it does not — the
-  timeout-less path never arms a timer).
-- **`blocking_*` panic conditions are now single-sourced** via
-  `include_str!`, having drifted across three of the six methods. The shared text
-  distinguishes a bounded stall (mandatory `timeout`) from an unbounded hang
-  (`timeout: None`), which the unified wording had previously flattened.
-- **`Actor::on_stop`'s contract was wrong**: a message handler returning `Err`
-  does *not* terminate the actor, so `on_stop` still runs. Task cancellation,
-  which does skip `on_stop`, was missing from the list.
-- **The dead-letter `operation` contract ignored the shutdown drain**, which
-  cannot know the sending API and records only the channel-level label —
-  `"tell"`/`"ask"` for the regular mailbox, `"tell_priority"`/`"ask_priority"`
-  for the priority channel — including for messages enqueued by
-  `blocking_tell` or `blocking_tell_priority`.
-- **`register_ask_edge` claimed no cycle can form outside an actor context.** It
-  is a detection blind spot, not a proof: `tokio::spawn`, `spawn_blocking` (the
-  pattern `blocking_ask` itself recommends) and hand-rolled threads do not
-  inherit the task-local, so even a self-`ask` from there hangs silently.
-- **`MetricsCollector` reported an active actor as idle** when the wall clock sat
-  before `UNIX_EPOCH` + 1 ms: such a clock is stored as `0` milliseconds, and
-  `0` doubled as the "no activity yet" sentinel.
-  Timestamps are now stored biased by one, keeping the type's all-`Relaxed`
-  contract intact.
-- The `ActorResult` supervision example discarded the `on_stop` cleanup error and
-  restarted the actor, because `is_runtime_failed()` matches the composite
-  `OnIdleThenOnStop` phase before `is_stop_failed()` can see it.
-- `BoxFuture`'s rationale claimed it keeps `futures` out of the public API;
-  `subscribe_idle` and `IdleSubscribeError` already expose `futures` types, so a
-  semver-breaking `futures` release is breaking for this crate too.
-- `error_display_all_variants` asserted only that messages were non-empty, and
-  skipped `PriorityChannelNotEnabled`/`IdleChannelNotEnabled` entirely — two
-  near-identical messages where a copy-paste swap was undetectable.
-- **The FAQ supervision example (Q17) did not compile against the API** — it
-  matched `ActorResult::Failed { error, .. }`, a field that does not exist — and
-  labelled every `JoinError` "panicked", which also covers cancellation. It now
-  splits `is_panic()` from cancellation and reads the payload with
-  `JoinError::into_panic()`; `tests/panic_diagnostics_tests.rs` runs the same
-  match.
-- **The FAQ described `ActorResult::Failed` by fields it no longer has**
-  (`actor`, `error`, `secondary_error`, `phase`) in Q11, Q12, Q13 and Q22. It
-  now describes `Failed { failure, killed }` with a table of the
-  `ActorFailure` variants, the accessors, and the `on_stop` error case Q13
-  omitted. Q11 no longer says the actor is destroyed after `on_stop`; the
-  instance is returned in the `ActorResult`.
-- **What happens on a panic was documented only in part.** The `Actor` trait
-  docs, `on_stop` and FAQ Q13 now state it in one place: `on_stop` is not
-  called, the actor struct is dropped, queued `tell`s become
-  `DiscardedAtShutdown` dead letters, an in-flight `ask` gets `Error::Receive`,
-  and under `panic = "abort"` none of it runs. Those drain and `Drop` behaviours
-  had no test; they now do. The debugging guide no longer lists
-  "panic recovery", which the runtime does not do.
+  Each of these values is now dropped, each such `tell` is recorded as
+  `DiscardedAtShutdown` (unless the subscriber panics on a record), and the first
+  panic reaches the `JoinHandle` as `Err(JoinError)`. A second panic in the `Drop`
+  of a value that belongs to the panicking call itself (its message, `args`,
+  event or reply) still aborts.
 - **An actor task cancelled before its first poll dropped its queued `tell`s
-  without a dead-letter record.** The shutdown drain guard was built inside the
-  task future, so `JoinHandle::abort()` or a runtime shutdown right after
-  `spawn` — on a `current_thread` runtime, a `tell` returns `Ok` without
-  yielding, so the task has not run yet — dropped the receivers with no
-  `DiscardedAtShutdown` record. `spawn_with_options` now builds the guard
-  before spawning the task.
-- **A `#[cfg(...)]` on a `#[handler]` method did not reach its generated
-  `impl Message<_>`.** With the cfg off, the method was removed but the impl
-  still called it, so a feature-gated handler failed to compile ("no method
-  named …") in exactly the builds that disabled the feature, unless another
-  method had the same name (see BREAKING CHANGES). The cfg is now copied onto
-  the impl.
-- **A `where` clause on a `#[handler]` method did not reach its generated
-  `impl Message<_>`.** A bound the impl block lacked (`where T: Clone` on one
-  handler of a generic actor) failed with E0277 inside the generated call. The
-  predicates are now copied onto the impl, except those naming the method's
-  own lifetime parameters, which the impl cannot declare.
-- **The derive macros named standard-library items by paths that the call site
-  could shadow.** The generated code used `std::convert::Infallible`,
-  `std::result::Result`, `std::any::type_name` and bare `Ok(..)` / `Err(..)`,
-  so a crate with its own module named `std`, or with an `Ok`/`Err` brought
-  into scope by a glob import (`use Status::*;`), failed to compile inside the
-  generated `impl Actor` / `impl Message<_>`. These are now absolute `::core::…`
-  paths. The reverse case now fails instead: a handler returning a user-defined
-  enum whose own `Err` variant was imported at the call site — see
-  [Migrating from 0.18.x](#migrating-from-018x).
+  without a dead letter**, for example after `JoinHandle::abort()` or a runtime
+  shutdown right after `spawn`. They are now recorded as `DiscardedAtShutdown`.
+- **A remaining `ActorRef` kept the memory of a stopped actor's task allocated**
+  with `tokio` older than 1.53. It no longer does, on any `tokio` version that
+  this crate accepts.
+
+**Sending:**
+
+- **`blocking_*` calls with a timeout could wait forever.** On a multi-thread
+  runtime the deadline was kept by the caller's runtime, and each blocked call
+  made from a task holds one of its threads. Once the calls held every worker and
+  used up `max_blocking_threads` (512 by default), no deadline passed and no actor
+  on that runtime ran. The calling thread now keeps the deadline itself. Such a
+  call also no longer panics when the caller's runtime has no time driver or shuts
+  down during the call. With `timeout: None` the runtime still stops in that case;
+  see the "Worker-pool caveat" of `blocking_ask`.
+- **An undelivered message that panicked in its `Drop` left no dead letter.**
+  `tell`, `ask`, `ask_priority` and the methods built on them dropped a message
+  for a stopped actor before they recorded the `ActorStopped` dead letter. The
+  record now comes first, as it already did in `tell_priority`, `blocking_tell`
+  and `blocking_tell_priority`. The caller still gets the panic of the message. If
+  the `tracing` subscriber panics on the record as well, the process now aborts,
+  as it already did in those three methods. A message dropped because a timeout
+  expired is not covered: a panic in its `Drop` still prevents the `Timeout` dead
+  letter.
+- **Records of a `blocking_*` call that waited on a thread of its own were outside
+  the caller's `tracing` span.** A call with a timeout, made outside a
+  multi-thread runtime, waits on a dedicated thread. Its dead letter and its logs
+  now carry the span that was current at the call. A subscriber installed with
+  `tracing::subscriber::with_default` still does not receive them.
+
+**Deadlock detection:**
+
+- **`deadlock-detection` missed two kinds of deadlock**, which hung or waited for
+  their timeout. Both now panic:
+  - a `blocking_ask` cycle, or a `blocking_tell(msg, None)` to the actor's own
+    full mailbox, in an `on_start`, `on_idle` or `on_stop` written as a plain `fn`
+    that returns a future, if the call is made before the future is returned;
+  - a `blocking_ask(msg, None)` cycle made in `block_in_place` with a
+    `current_thread` runtime entered.
+- **`deadlock-detection` panicked on an `ask_priority` that would have failed at
+  once.** A graceful stop closes the priority channel before `on_stop` runs, so an
+  `ask_priority` or `blocking_ask_priority` to the stopping actor returns
+  `Error::Send` without waiting. With the feature it was registered as a wait
+  first, and panicked if the `on_stop` was waiting for the caller in an `ask` or
+  made the call itself. An `ask` of any kind that timed out or was cancelled while
+  waiting for room in the queue also stayed registered while its message was
+  dropped, and a timed-out `ask_priority` until its dead letter was recorded, so
+  an actor that asked the caller back in the meantime panicked. Neither happens
+  any more. A narrower false positive remains; see "Limitations" in
+  `docs/deadlock_detection.md`.
+
+**Configuration and metrics:**
+
 - **`set_default_mailbox_capacity` accepted capacities above
   `tokio::sync::Semaphore::MAX_PERMITS`** and returned `Ok`, after which every
-  spawn that fell back to that default panicked inside `mpsc::channel`. It now
-  returns `Error::MailboxCapacity`; `SpawnOptions::mailbox_capacity` and
-  `with_idle_capacity` assert the same bound at the call site.
+  spawn that used that default panicked. It now returns `Error::MailboxCapacity`.
+  `SpawnOptions::mailbox_capacity` and `with_idle_capacity` panic at the builder
+  call for such a value.
+- **`last_activity` reported an active actor as idle** (`metrics` feature) when
+  the wall clock read before `UNIX_EPOCH` + 1 ms.
 
-### Migrating from 0.18.x
+**Macros:**
+
+- **A `#[cfg(...)]` on a `#[handler]` method did not reach its generated
+  `impl Message<_>`.** With the cfg off, the impl still called the removed method,
+  so a feature-gated handler failed to compile unless another method had the same
+  name. The cfg is now copied onto the impl.
+- **A `where` clause on a `#[handler]` method did not reach its generated
+  `impl Message<_>`.** A bound that the impl block lacked (`where T: Clone` on one
+  handler of a generic actor) failed with E0277. The predicates are now copied
+  onto the impl, except those that name a lifetime parameter of the method.
+- **`#[handler]` did not recognize a `Result` return type passed on by a
+  `macro_rules!` macro.** A handler with a return type written as a `$ret:ty`
+  fragment, or in parentheses, got no automatic error log for a failed `tell`.
+  Both forms are now recognized; see
+  [Migrating from 0.17.x to 0.18.0](#migrating-from-017x-to-0180). A third
+  parameter whose type comes from such a fragment was rejected even if it was
+  `&ActorRef<Self>`; it is now accepted.
+- **Names at the call site could break the generated code.** A crate module named
+  `std`, an `Ok` or `Err` brought into scope by an import such as
+  `use Status::*;`, or an enum actor with a variant named `Args`, `Error` or
+  `Reply` made `#[derive(Actor)]` or `#[message_handlers]` fail. The generated
+  code no longer uses paths that these names can shadow.
+- **The macros reported `deprecated` where you had allowed it.** A deprecated
+  actor, message or handler produced a warning on the generated impl that
+  `#[allow(deprecated)]` on the item did not silence. The impl now carries that
+  attribute if the actor type, the handler method or its impl block is
+  `#[deprecated]` or allows the lint. Otherwise nothing is added, so
+  `#![forbid(deprecated)]` keeps working.
+- **Pedantic clippy lints fired on code that the macros require.**
+  `#[derive(Actor)]` no longer triggers `clippy::unused_async_trait_impl` (Rust
+  1.98+), and a `#[handler]` method whose body contains no `await` no longer
+  triggers `clippy::unused_async`. Such a handler still triggers
+  `unused_async_trait_impl`, which is a clippy false positive
+  ([rust-clippy#17772](https://github.com/rust-lang/rust-clippy/issues/17772));
+  until clippy is fixed, add `#![allow(clippy::unused_async_trait_impl)]` to the
+  crate. For `expect` and `forbid` of these lints see
+  [Migrating from 0.17.x to 0.18.0](#migrating-from-017x-to-0180).
+
+### Documentation
+
+Apart from the cases listed under Fixed, 0.17.x already behaves as described here;
+only its documentation was wrong or missing.
+
+- **When `on_stop` runs.** A handler that returns `Err` does not end the actor, so
+  `on_stop` still runs later. After a panic or a cancellation of the task it does
+  not run: the actor is dropped, queued `tell`s become `DiscardedAtShutdown` dead
+  letters and a waiting `ask` gets `Error::Receive`. Under `panic = "abort"` none
+  of this happens.
+- **What `stop()` discards.** Only regular messages sent after `stop()` are
+  discarded; a priority message accepted before the actor dequeues the stop signal
+  is still processed. The priority and idle-subscribe channels close before
+  `on_stop` runs in a graceful stop. `Error::Send`, the `ActorStopped` dead letter
+  and an `upgrade()` that returns `None` therefore do not prove that the actor has
+  terminated.
+- **Calls that wait for the actor itself.** In the actor's own handler or
+  lifecycle hook, `ask` and `ask_join` never return, even with an empty mailbox,
+  and `ask_with_timeout` waits for its whole timeout; with `deadlock-detection`
+  these three panic. `wait_stopped()` never completes there. The async methods are
+  not a way out of a self-call or a cycle made with a `blocking_*` method.
+- **Panics of the send methods.** The `*_with_timeout` methods, and the
+  `*_priority` methods of an actor with a priority channel, panic when polled
+  outside a Tokio runtime or in one without a time driver. `blocking_tell` and
+  `blocking_tell_priority` can panic even with room in the queue: a panic in the
+  `Drop` of a message that this call itself discards reaches the caller. The
+  `blocking_*` methods now share one description of their panics.
+- **What `deadlock-detection` sees.** It tracks calls made directly in a handler
+  or a lifecycle hook, not those of a task or thread that the handler waits for,
+  such as one from `tokio::spawn` or `spawn_blocking`; a cycle through these hangs.
+  It does not detect `wait_stopped()` on the actor itself. An `ask` that closes a
+  cycle panics even if an outer `select!` or `timeout` would have ended the wait.
+- **Dead letters.** `ReplyDropped` covers a stop, a `kill()` or a cancellation
+  before the reply, not a handler that returned `Err`. A send whose future is
+  dropped before admission leaves no dead letter. A message discarded at shutdown
+  is labelled by its channel (`"tell"`, `"ask"`, `"tell_priority"`,
+  `"ask_priority"`), also if a `blocking_*` method sent it.
+- **`ActorResult`.** `Failed { killed: false, .. }` also covers `on_start` and
+  `on_idle` errors, for which nobody requested a stop, and `is_stop_failed()` also
+  an `on_stop` error after `kill()`. The supervision example restarted the actor
+  without looking at the `on_stop` error of `OnIdleThenOnStop`.
+- **Metrics.** `message_count` and the processing times include messages whose
+  handler returned `Err`. The idle processing times cover successful `on_idle`
+  calls only, and `last_activity` is truncated to whole milliseconds.
+- **The `tracing` feature does not switch logging on.** The `tracing` crate is a
+  required dependency and always logs. The feature adds only spans and one DEBUG
+  event per handled message with its processing time.
+- **`futures` types are part of the public API** (`subscribe_idle`,
+  `IdleSubscribeError`), so a breaking `futures` release breaks this crate too.
+  The docs of `BoxFuture` claimed the opposite.
+- **FAQ and book.** Both described a `MessageHandler` trait that does not exist and
+  the removed macro `impl_message_handler!`; a type that implements `Message<T>`
+  needs no registration. The FAQ described fields of `ActorResult::Failed` that no
+  longer exist, and its supervision example (Q17) did not compile. The example now
+  also tells a panic from a cancellation. The debugging guide listed a "panic
+  recovery" that the runtime does not do.
+
+### Migrating from 0.17.x to 0.18.0
 
 The items are split by whether the compiler reports the affected code. Items in
 the second group compile unchanged and behave differently at run time; check
 them by searching for the affected calls.
 
 **Reported by the compiler:**
+
+- **Build with Rust 1.85 or newer.** Cargo reports an older compiler before it
+  builds the crate. A crate that must support one stays on 0.17.x, and there it
+  needs `tokio` 1.53 or older, because `tokio` 1.54 requires Rust 1.85 as well.
+
+- **Add `..` to a pattern that names every field of an `Error` variant** (E0638):
+
+  ```rust
+  // Before (0.17.x)
+  if let Error::ChannelFull { identity, channel } = &err { /* ... */ }
+  // After (0.18.0)
+  if let Error::ChannelFull { identity, channel, .. } = &err { /* ... */ }
+  ```
+
+  A struct literal of an `Error` variant, typically in a test double, fails with
+  E0639. There is no public constructor: obtain the error from the call that
+  returns it, or have the test double return its own error type.
+
+- **Compare `operation` and `channel` with the enums `Operation` and `Channel`**,
+  or compare the label. A `match` on either enum needs a `_` arm.
+
+  ```rust
+  use rsactor::Operation;
+
+  match err {
+      // Before (0.17.x)
+      // Error::Timeout { operation, .. } if operation == "ask" => { /* ... */ }
+      // After (0.18.0)
+      Error::Timeout { operation: Operation::Ask, .. } => { /* ... */ }
+      // or: Error::Timeout { operation, .. } if operation.as_str() == "ask"
+      _ => {}
+  }
+  ```
 
 - **Add a `_` arm when matching `ActorFailure` or `FailurePhase`:**
 
@@ -442,43 +470,29 @@ them by searching for the affected calls.
   }
   ```
 
-- **The derive macros need `rsactor` in the extern prelude.** A crate that
-  reached rsactor only through a facade re-export or a `use … as rsactor` alias
-  adds `rsactor` to its own `[dependencies]`. A renamed dependency
-  (`actors = { package = "rsactor", … }`) can instead declare, at the crate root:
+- **Make `rsactor` resolve in the extern prelude** if the macros fail with E0433.
+  A crate that reached rsActor only through a facade re-export or a
+  `use … as rsactor` alias adds `rsactor` to its own `[dependencies]`. A renamed
+  dependency (`actors = { package = "rsactor", … }`) can instead declare, at the
+  crate root:
 
   ```rust
   extern crate actors as rsactor;
   ```
 
-- **Remove calls to `ActorRef::drop_priority_sender_for_test`** (`test-utils`).
-  There is no replacement: a reference can no longer lose one channel while
-  keeping the others. A test of `ActorWeak::upgrade` drops every `ActorRef`,
-  awaits the `JoinHandle` (the actor task holds a reference of its own until
-  `on_start` returns), and asserts that `upgrade()` returns `None`.
+- **Move `#[message_handlers(...)]` arguments onto `#[handler(...)]`, and keep one
+  `#[handler]` per method.** 0.17.x used the first `#[handler]`; keep that one to
+  keep the behavior.
 
-- **Move `#[message_handlers(...)]` arguments onto `#[handler(...)]`.**
-
-- **Change syntax in a `#[message_handlers]` block that `syn` 3 does not parse**,
-  also where a `#[cfg]` disables it. Move a `static` closure to a free function
-  or to an impl block without the attribute. Write `const impl Trait for Type`
-  in place of `impl const Trait for Type`. Remove the visibility from a nested
-  `pub impl Type { … }`. Any other form that fails with an "expected …" error
-  can be moved out of the block in the same way.
-
-- **Replace a by-value `mut self` handler receiver with `&mut self`.** Only a
-  `Copy` actor could compile it, and its state changes were made on a copy and
-  discarded; with `&mut self` they persist, so check the handler did not depend
-  on that.
-
-- **Write `&mut self` in place of a `mut self: <type>` handler receiver** such as
-  `mut self: &Self`, `mut self: &&mut Self`, an alias for `&mut Self`,
-  `mut self: (&mut Self)` or a `$t:ty` macro fragment.
+- **Write the handler receiver as `&mut self`** in place of `mut self` or
+  `mut self: <type>`. With by-value `mut self`, which only a `Copy` actor could
+  compile, state changes were made on a copy and discarded. They now persist, so
+  check that the handler did not depend on that.
 
 - **Remove type and const parameters from `#[handler]` methods.** Write
   `&ActorRef<Self>` in place of `&ActorRef<A>`, and use the concrete type or
   value where the body or the rest of the signature named the parameter. A
-  parameter the impl block declares (`impl<T> MyActor<T>`) is still accepted.
+  parameter that the impl block declares (`impl<T> MyActor<T>`) is still accepted.
 
 - **Write the third handler parameter as a path ending in `ActorRef`**
   (`&ActorRef<Self>` or `&rsactor::ActorRef<Self>`) if it named an alias through
@@ -493,22 +507,13 @@ them by searching for the affected calls.
 
 - **Remove a handler's `where` predicate that fails with E0275 or E0277 in the
   generated `impl Message<_>`**, such as `where Self: Message<Ping>` on the
-  `Ping` handler. A handler that compiled in 0.18.x does not need the
+  `Ping` handler. A handler that compiled in 0.17.x does not need the
   predicate: the generated impl called the method without declaring it, so the
   impl block's own bounds already satisfy it.
 
-- **Remove a handler's `where` predicate that now triggers a lint on the
-  generated impl.** The lint is reported even if the method or the impl block
-  allows it: rustc's `deprecated` for a deprecated trait in the predicate, and
-  under clippy the lints that inspect bounds and paths, such as
-  `clippy::type_repetition_in_bounds`, `clippy::trait_duplication_in_bounds` and
-  `clippy::absolute_paths`. These are warnings, and errors under
-  `-D warnings`. To keep the predicate, allow the lint on the enclosing module
-  or the crate.
-
 - **Put `#[handler]` on every `#[cfg]` variant of a handler.** With the
   attribute on only one variant, the other configuration now has no
-  `Message<_>` impl. 0.18.x rejected the attribute on both variants with E0119.
+  `Message<_>` impl. 0.17.x rejected the attribute on both variants with E0119.
 
   ```rust
   #[cfg(feature = "x")]
@@ -520,42 +525,55 @@ them by searching for the affected calls.
   async fn handle_ping(&mut self, _: Ping, _: &ActorRef<Self>) -> u32 { 2 }
   ```
 
-- **Under clippy, remove `#[expect(clippy::unused_async)]` from `#[handler]`
-  methods whose body contains no `await`.** The macro now allows the lint there,
-  so the expectation is reported as `unfulfilled_lint_expectations` (a warning,
-  an error under `-D warnings`). The same applies to an `expect` on the enclosing
-  impl block, module or crate when only such handlers triggered the lint. An
-  `#[allow]` needs no change.
-
-- **Under clippy, replace `forbid(clippy::unused_async)` with `deny`** if it
-  covers a `#[handler]` method whose body contains no `await`. The macro's
-  `allow` conflicts with `forbid` and fails with E0453, including on a handler
-  that passed before because its only `await` comes from a macro such as
-  `tokio::join!`. Forbidding the group (`forbid(clippy::pedantic)`) reports the
-  same conflict as the `forbidden_lint_groups` warning instead.
-
-- **Under clippy 1.98 or newer, remove
-  `#![expect(clippy::unused_async_trait_impl)]`** from a module or crate where
-  only `#[derive(Actor)]` triggered the lint. The derived `on_start` no longer
-  does, so the expectation is reported as `unfulfilled_lint_expectations`. It
-  stays fulfilled where a `#[handler]` method awaits nothing (see Fixed).
-
-- **A `#[handler]` returning a user-defined enum with its own `Err` variant
-  fails with E0308 on the `#[message_handlers]` line.** This covers an enum
-  named `Result` (the macro detects result types by name) and any type marked
-  `#[handler(result)]`. 0.18.x generated a bare `Err(..)` pattern in
-  `on_tell_result`, which resolved to the enum's variant when the call site
-  imported it (`use Outcome::*;` or `use Outcome::Err;`); the pattern is now
-  `::core::result::Result::Err`, which only matches the standard `Result`.
-  Return `core::result::Result` (a type alias for it works with
-  `#[handler(result)]`), or replace that handler's `#[handler]` /
-  `#[handler(result)]` with `#[handler(no_log)]`. Keep a single attribute:
+- **Change a `#[handler]` that returns an enum of your own with an `Err` variant**
+  if `#[message_handlers]` fails with E0308. Return `core::result::Result` (a type
+  alias for it works with `#[handler(result)]`), or replace the handler's
+  attribute with `#[handler(no_log)]`. Keep a single attribute:
   `#[handler(result, no_log)]` is rejected (`result` and `no_log` are mutually
-  exclusive), and of several `#[handler]` attributes on one method only the
-  first is read, so a `#[handler(no_log)]` added after the existing one is
-  ignored. `no_log` also removes the automatic error log; to keep logging the
-  enum's error, remove `#[handler]` from that method, implement `Message<_>`
-  for its message by hand and override `on_tell_result`.
+  exclusive), and so is a second `#[handler]` on the same method. `no_log` also
+  removes the automatic error log. To keep logging the enum's error, remove
+  `#[handler]` from that method, implement `Message<_>` for its message by hand
+  and override `on_tell_result`. For E0277 or E0308 on a return type that comes
+  from a `$ret:ty` macro fragment, see that item in the second group.
+
+- **Change syntax in a `#[message_handlers]` block that `syn` 3 does not parse**,
+  also where a `#[cfg]` disables it. Move a `static` closure to a free function
+  or to an impl block without the attribute. Write `const impl Trait for Type`
+  in place of `impl const Trait for Type`. Remove the visibility from a nested
+  `pub impl Type { … }`. Any other form that fails with an "expected …" error
+  can be moved out of the block in the same way.
+
+- **Remove calls to `ActorRef::drop_priority_sender_for_test`** (`test-utils`).
+  There is no replacement: a reference can no longer lose one channel while
+  keeping the others. A test of `ActorWeak::upgrade` drops every `ActorRef`,
+  awaits the `JoinHandle` (the actor task holds a reference of its own until
+  `on_start` returns), and asserts that `upgrade()` returns `None`.
+
+- **Adjust lint attributes that cover generated code.** Except for E0453, these
+  are warnings, and errors under `-D warnings`. The `expect`s below are reported
+  as `unfulfilled_lint_expectations`.
+  - Remove `#![expect(deprecated)]` from a module or crate where only a generated
+    impl triggered the lint, for an actor type, handler or impl block that is
+    `#[deprecated]` or has `#[allow(deprecated)]`.
+  - Under clippy, remove `expect(clippy::unused_async)` where only `#[handler]`
+    methods whose body contains no `await` triggered the lint. An `allow` needs no
+    change.
+  - Under clippy, replace `forbid(clippy::unused_async)` with `deny` if it covers
+    such a handler. The macro's `allow` conflicts with `forbid` and fails with
+    E0453, also if the handler awaits only inside a macro call such as
+    `tokio::join!`. Forbidding the group (`forbid(clippy::pedantic)`) gives the
+    `forbidden_lint_groups` warning instead.
+  - Under clippy 1.98 or newer, remove
+    `#![expect(clippy::unused_async_trait_impl)]` where only `#[derive(Actor)]`
+    triggered the lint. It stays fulfilled where a `#[handler]` method awaits
+    nothing.
+  - Remove a handler's `where` predicate that now triggers a lint on the generated
+    impl, or allow the lint on the enclosing module or the crate. Under clippy
+    these are the lints that inspect bounds and paths, such as
+    `clippy::type_repetition_in_bounds`, `clippy::trait_duplication_in_bounds` and
+    `clippy::absolute_paths`; an `allow` on the method or the impl block does not
+    silence them. rustc's `deprecated`, for a deprecated trait in the predicate,
+    is not reported if the method or the impl block has `#[allow(deprecated)]`.
 
 **Not reported by the compiler:**
 
@@ -565,7 +583,7 @@ them by searching for the affected calls.
   ```rust
   use std::error::Error as _;
 
-  // Before (0.18.x): the panic text was part of `{err}`
+  // Before (0.17.x): the panic text was part of `{err}`
   tracing::error!("actor task failed: {err}");
 
   // After: append each source
@@ -584,19 +602,44 @@ them by searching for the affected calls.
   }
   ```
 
-- **A precision in `Operation` / `Channel` / `FailurePhase` formatting now
-  truncates.** Use `as_str()` for the full label:
+- **More lost messages are recorded as dead letters**, each with a `tracing` event
+  and an increment of `dead_letter_count()`. A test that asserts an exact count
+  must expect them. The counter is process-global, so another test in the same
+  binary can add to it. New records are:
+  - `DiscardedAtShutdown` for a `tell` queued to an actor whose task is cancelled
+    before its first poll, by `JoinHandle::abort()` or by the end of its runtime.
+    A current-thread `#[tokio::test]` that returns right after `spawn` and a
+    `tell` does this.
+  - `DiscardedAtShutdown` for a `tell`, and `ReplyDropped` for an `ask`, that
+    raced the actor's shutdown.
+  - `DiscardedAtShutdown` for each `tell` queued behind a message that panics in
+    its `Drop` at shutdown, and `ActorStopped` for an undelivered message that
+    panics in its `Drop`.
+  - `RuntimeUnavailable` for a `blocking_*` call that cannot start its thread or
+    its temporary runtime.
 
-  ```rust
-  // Before (0.18.x): `{op:.10}` printed "blocking_ask_priority"
-  // After: it prints "blocking_a"; this prints the full label
-  let label = op.as_str();
-  ```
+- **Shutdown no longer skips cleanup after a panic in the `Drop` of a leftover
+  message or an idle stream.** The actor's own `Drop` now runs, every other
+  leftover message and idle stream is dropped, and a second such panic no longer
+  aborts the process: the `JoinHandle` returns `Err(JoinError)`.
 
-  A width now pads as well: 0.18.x ignored it for all three types, so
-  `format!("{:>10}", FailurePhase::OnStart)` returned `"OnStart"` and now
-  returns `"   OnStart"`. Check column-aligned log lines and string assertions
-  that format these types with a width.
+- **A panic in an actor logs an ERROR record**,
+  `Actor <identity> task is ending during a panic unwind; queued messages are discarded`.
+  A panicking thread that drops a current-thread runtime, as a failing
+  `#[tokio::test]` does, emits one for every live actor on it. Under
+  `panic = "abort"` there is none. A test that asserts that no ERROR event was
+  logged, or an alert on ERROR counts, must expect these records.
+
+- **A `#[handler]` whose `Result` return type comes from a `macro_rules!`
+  `$ret:ty` fragment, or is written in parentheses, now logs its `Err` on
+  `tell`** as an ERROR record, like every other handler that returns `Result`. To
+  keep it silent, mark the handler `#[handler(no_log)]`.
+
+  The log requires the error type to implement `Display`. If it does not, the
+  handler now fails to compile with E0277; implement `Display` or use
+  `#[handler(no_log)]`. The same handler fails with E0308 if the type only has
+  the name `Result`: a struct or enum of that name, or an associated type such as
+  `<Q as Query>::Result`. Mark it `#[handler(no_log)]`.
 
 - **The process-wide default capacity is read at spawn.** A `SpawnOptions`
   built before `set_default_mailbox_capacity` now picks up the new default. Pin
@@ -605,7 +648,7 @@ them by searching for the affected calls.
   ```rust
   let opts = SpawnOptions::new().with_priority();
   rsactor::set_default_mailbox_capacity(1024)?;
-  // 0.18.x: this spawn used the default in effect at `SpawnOptions::new()`
+  // 0.17.x: this spawn used the default in effect at `SpawnOptions::new()`
   // now:    it uses 1024
   let (actor_ref, handle) = rsactor::spawn_with_options::<MyActor>(args, opts);
 
@@ -614,173 +657,42 @@ them by searching for the affected calls.
   ```
 
 - **`set_default_mailbox_capacity` rejects capacities above
-  `tokio::sync::Semaphore::MAX_PERMITS`** with `Error::MailboxCapacity`. 0.18.x
-  returned `Ok(())` and panicked later, inside `mpsc::channel`, at the first
-  spawn that fell back to that default; a program that set such a value but
-  passed a capacity to every spawn ran without error and now gets `Err` from
-  the setter. Pass a value within the bound. `SpawnOptions::mailbox_capacity`
-  and `with_idle_capacity` panic for the same values at the builder call
-  instead of at spawn.
+  `tokio::sync::Semaphore::MAX_PERMITS`** with `Error::MailboxCapacity`. 0.17.x
+  returned `Ok(())` and panicked at the first spawn that used that default, so a
+  program that passed a capacity to every spawn ran without error and now gets
+  `Err` from the setter. Pass a value within the bound.
+  `SpawnOptions::mailbox_capacity` and `with_idle_capacity` panic for the same
+  values at the builder call instead of at spawn.
 
-  ```rust
-  // 0.18.x: Ok(())
-  // now:    Err(Error::MailboxCapacity { .. })
-  let result = rsactor::set_default_mailbox_capacity(usize::MAX);
-  ```
+- **With `deadlock-detection`, two more kinds of deadlock panic.** They used to
+  hang, or to end in `Error::Timeout`:
+  - `on_start`, `on_idle` or `on_stop` is a plain `fn` that returns a future, and
+    before it returns, it closes a cycle with `blocking_ask` or calls
+    `blocking_tell(msg, None)` on the actor's own full mailbox. Send from a
+    spawned task that the hook does not wait for.
+  - A `blocking_ask(msg, None)` made in `block_in_place`, with a `current_thread`
+    runtime entered, closes a cycle.
 
-- **An actor task cancelled before its first poll now records its queued
-  `tell`s** — whether by `JoinHandle::abort()` or by dropping or shutting down
-  its runtime. 0.18.x recorded nothing on that path; each such `tell` now
-  produces a `DiscardedAtShutdown` dead letter (a `tracing` event and a
-  `dead_letter_count()` increment). The runtime path is deterministic on a
-  current-thread runtime: a `#[tokio::test]` (current-thread by default) whose
-  body returns right after `spawn` and a `tell` (which does not yield while the
-  mailbox has capacity) never polls the actor task, and the runtime drops it on
-  the test thread when the test ends. On a multi-thread runtime a worker thread
-  drops the task, and whether it was polled first depends on scheduling. A test that asserts an exact
-  `dead_letter_count()` after aborting a freshly spawned actor, or that runs in
-  the same binary as a test like the one above (the counter is
-  process-global), must expect these records.
+- **An actor with an always-ready idle stream now yields after every 256 idle
+  events.** Other tasks on the same worker thread run at that point; 0.17.x ran
+  `on_idle` without a break for as long as the stream was ready. An `on_idle` that
+  awaits something pending already yielded there.
 
-- **A `blocking_*` call that cannot start its thread or runtime now records a
-  `RuntimeUnavailable` dead letter.** Outside a multi-thread runtime, a failed
-  thread spawn or runtime build returned `Error::Runtime` in 0.18.x and
-  recorded nothing; it still returns `Error::Runtime`, and now also produces a
-  `DeadLetterReason::RuntimeUnavailable` dead letter (a `tracing` event and a
-  `dead_letter_count()` increment). A test that asserts an exact
-  `dead_letter_count()` around such a failure must expect these records.
+- **A width or precision in the format of a `FailurePhase` now applies.**
+  `format!("{:>10}", FailurePhase::OnStart)` returned `"OnStart"` and now returns
+  `"   OnStart"`. A precision truncates; use `as_str()` for the full label.
 
-- **An actor task ending during a panic unwind now logs an `error!` record.**
-  0.18.x logged nothing on that path. One ERROR-level event,
-  `Actor <identity> task is ending during a panic unwind; queued messages are discarded`,
-  is emitted when an actor's `on_start`, a message handler, `on_idle` or
-  `on_stop` panics, and for every live actor task on a current-thread runtime
-  (the `#[tokio::test]` default) that a panicking thread drops — so one
-  panicking test can produce several. A multi-thread runtime drops its tasks on
-  its worker threads and emits none for them; under `panic = "abort"` nothing
-  is emitted. A test that captures logs and asserts no ERROR event, or an alert
-  on ERROR counts, must expect these records.
+- **Log filters and text comparisons may need an update.** The record "dropped N
+  idle subscription(s) queued at shutdown" has the target `rsactor::mailbox` (was
+  `rsactor::actor`); add that target to the filter, or filter on `rsactor`. The
+  `Display` texts of `Error::Runtime` and of the `Error::Send` from
+  `subscribe_idle` changed too (see Changed); match on the variant instead.
 
 - **With `metrics`, `last_activity` is `Some(UNIX_EPOCH)` instead of `None`**
   for an actor whose work completed while the wall clock read before
-  `UNIX_EPOCH` + 1 ms. This applies to `ActorRef::last_activity()` and
-  `MetricsSnapshot::last_activity`. `None` now means only that no message or
-  idle event has completed, so code that branches on `None` takes the other
-  branch for such an actor.
-
-## [0.18.0] - 2026-07-11
-
-A focused API-hardening follow-up from a second source-review pass. It
-future-proofs the `Error` type against field additions, replaces two
-stringly-typed error discriminants with real enums, adds a named accessor for
-the `ActorResult` tuple conversion, and lets `ActorRef` / `ActorWeak` implement
-`Debug` regardless of the actor type. The compiler flags every site a breaking
-change affects; all but one (constructing an `Error` variant outside the crate)
-are mechanical to update. Two output changes are not reported by the
-compiler, and both are listed under Changed. The `Debug` output of
-`Error::Timeout` and `Error::ChannelFull` changed; per the note at the top, it
-is not a breaking change. Formatting the `operation` or `channel` field with a
-width or precision (`{:<14}`, `{:.5}`) also changed: the 0.17.x
-`&'static str` fields honored both, while the new enums' `Display` ignores
-them (the following release honors them again). See
-[Migrating from 0.17.x to 0.18.0](#migrating-from-017x-to-0180).
-
-### ⚠️ BREAKING CHANGES
-
-- **`Error`'s struct variants are now individually `#[non_exhaustive]`.** A match
-  in a downstream crate that binds *every* field of a variant must now add `..`
-  (e.g. `Error::ChannelFull { identity, channel, .. }`). This lets a future
-  release add a field to an existing variant without a breaking change —
-  something the enum-level `#[non_exhaustive]` alone did not permit. Errors are
-  library-generated, so external construction was never part of the contract.
-- **`Error::Timeout.operation` changed from `&'static str` to the new
-  `Operation` enum.** Code that compared it against string literals must match
-  the enum (or call `operation.as_str()`).
-- **`Error::ChannelFull.channel` changed from `&'static str` to the new
-  `Channel` enum.**
-
-### Added
-
-- **`Operation` and `Channel` enums** (both `#[non_exhaustive]`, each with a
-  `const fn as_str()`, `Display`, and derived `Debug`, `Clone`, `Copy`,
-  `PartialEq`, `Eq` and `Hash`) identify the operation family behind an
-  `Error::Timeout` and the bounded channel behind an `Error::ChannelFull`,
-  replacing the previous doc-maintained string sets with compiler-checked
-  variants.
-- **`ActorResult::into_parts()`** — a named equivalent of the
-  `From<ActorResult<T>>` tuple conversion, since the anonymous
-  `(Option<T>, Option<T::Error>)` tuple does not carry its slot meanings in its
-  type. The `From` impl is retained and now delegates to it.
-
-### Changed
-
-- **`ActorRef<T>` and `ActorWeak<T>` now implement `Debug` for every actor
-  type**, not only those that are themselves `Debug`. A manual impl replaces
-  `#[derive(Debug)]`, dropping the derive's spurious `T: Debug` bound (all
-  fields are unconditionally `Debug`). Purely additive.
-- `{:?}` of `Error::Timeout` and `Error::ChannelFull` prints the enum variant
-  (`operation: Ask`, `channel: IdleSubscribe`) instead of a quoted string
-  (`operation: "ask"`); `Display` and `as_str()` keep the snake_case labels.
-- `Display` of `Error::Timeout.operation` and `Error::ChannelFull.channel`
-  ignores width and precision. The 0.17.x `&'static str` fields padded and
-  truncated (`format!("{:<6}|", operation)` gave `"ask   |"`); the enums'
-  `Display` writes the label unchanged (`"ask|"`). The following release
-  restores padding and truncation.
-- Deadlock-detection panic messages now route through a single shared prefix
-  constant, so the slow-path re-raise check cannot silently drift from the
-  panic text (internal).
-
-### Documentation
-
-- Install snippets bumped to `0.18`. Doc-comment accuracy fixes for
-  `subscribe_idle`'s wrapped return type, the `blocking_*` panic conditions
-  (timer-disabled multi-thread runtimes), weak-handle `upgrade` semantics after
-  the runtime loop exits, the graceful-stop priority-drain quiet window, and the
-  process-global dead-letter counter's parallel-test caveat.
-
-### Migrating from 0.17.x to 0.18.0
-
-The compiler flags each site affected by the items below.
-
-- **`Error` variants are `#[non_exhaustive]` — add `..` when binding all
-  fields:**
-
-  ```rust
-  // Before (0.17.x)
-  if let Error::ChannelFull { identity, channel } = &err { /* ... */ }
-  // After (0.18.0)
-  if let Error::ChannelFull { identity, channel, .. } = &err { /* ... */ }
-  ```
-
-  The same attribute rejects a struct literal of any `Error` variant outside
-  rsactor (E0639), so code that built one by hand — typically a test double
-  returning `Error::Send { .. }` — no longer compiles. There is no public
-  constructor; obtain the error from the call that returns it, or have the
-  test double return its own error type.
-
-- **`operation` is now an `Operation` enum, not a `&str`:**
-
-  ```rust
-  use rsactor::Operation;
-
-  // Before (0.17.x)
-  match err {
-      Error::Timeout { operation, .. } if operation == "ask" => { /* ... */ }
-      _ => {}
-  }
-  // After (0.18.0) — match the enum, or compare the label
-  match err {
-      Error::Timeout { operation: Operation::Ask, .. } => { /* ... */ }
-      // or: Error::Timeout { operation, .. } if operation.as_str() == "ask" => { /* ... */ }
-      _ => {}
-  }
-  ```
-
-- **Prefer the named accessor over the tuple `From` (the `From` still works):**
-
-  ```rust
-  let (actor, error) = result.into_parts(); // was: let (actor, error) = result.into();
-  ```
+  `UNIX_EPOCH` + 1 ms. `None` now means only that no message or idle event has
+  completed. This applies to `ActorRef::last_activity()` and
+  `MetricsSnapshot::last_activity`.
 
 ## [0.17.0] - 2026-06-15
 
