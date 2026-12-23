@@ -1,58 +1,39 @@
 # Weak Reference Demo
 
-This example demonstrates `ActorWeak` for weak references to actors — references that don't prevent the actor from being dropped.
+`ActorWeak<T>`, a reference that does not keep its actor running. The example takes a weak reference to a `PingActor`, upgrades it while the actor is running, and then drops the only `ActorRef` to show that the actor stops and that the weak reference reports it. [Weak References](../advanced/weak_references.md) covers when to hold one.
 
-## Key Concepts
+## What to look at
 
-- **`ActorRef::downgrade()`**: Create a weak reference from a strong reference
-- **`weak_ref.upgrade()`**: Try to get a strong reference back (returns `None` if actor is dead)
-- **`weak_ref.is_alive()`**: Heuristic check if the actor might still be alive
-- **`weak_ref.identity()`**: Always available, even after the actor is dropped
+- `ActorRef::downgrade(&actor_ref)` creates the `ActorWeak<PingActor>`. `weak_ref.identity()` is available for as long as the weak reference exists, before and after the actor stops.
+- `weak_ref.upgrade()` returns `Option<ActorRef<PingActor>>`. A weak reference cannot send a message; the `ActorRef` from `upgrade()` can, and steps 2 and 4 use it for `ask(Ping)` and `ask(GetStatus)`. The upgraded reference is a strong reference like any other, and it is dropped at the end of each `if let` block.
+- Step 5 is `drop(actor_ref)`. No other strong reference is left, so the actor stops on its own, without `stop()` or `kill()`. The log line "Actor termination due to all actor_ref instances being dropped" marks that, and `on_stop` runs with `killed: false`.
+- After the drop, `weak_ref.is_alive()` is `false` and `weak_ref.upgrade()` is `None`. Both are point-in-time checks: `is_alive()` can change between the call and the next operation, which is why code that wants to send goes through `upgrade()` and not through `is_alive()` followed by a send.
+- Step 7 awaits `join_handle`. The actor has already stopped by then; the await collects `ActorResult::Completed { actor, killed: false }`, and the actor value still carries its `ping_count` of 3.
 
-## Code Walkthrough
+## Source
 
-### Creating and using weak references
+`examples/weak_reference_demo.rs`, without its license header:
 
-```rust
-let (actor_ref, join_handle) = spawn::<PingActor>("TestActor".to_string());
-
-// Create a weak reference
-let weak_ref = ActorRef::downgrade(&actor_ref);
-println!("Weak ref is_alive: {}", weak_ref.is_alive());
-
-// Upgrade and use
-if let Some(strong_ref) = weak_ref.upgrade() {
-    let response: String = strong_ref.ask(Ping).await?;
-    println!("Response: {response}");
-}
-```
-
-### Behavior after dropping strong reference
-
-```rust
-drop(actor_ref);
-tokio::time::sleep(Duration::from_millis(100)).await;
-
-// Weak reference reflects the actor's state
-println!("is_alive: {}", weak_ref.is_alive());
-
-if let Some(strong) = weak_ref.upgrade() {
-    // Actor might still be running if other strong refs exist
-    let _ = strong.ask(Ping).await;
-} else {
-    println!("Actor is no longer available");
-}
-```
-
-### Identity survives actor death
-
-```rust
-// Identity is always available, even after actor termination
-println!("Actor ID: {}", weak_ref.identity());
+```rust,ignore
+{{#include ../../../examples/weak_reference_demo.rs:4:}}
 ```
 
 ## Running
 
 ```bash
 cargo run --example weak_reference_demo
+```
+
+Without the log lines, the output from step 5 on is:
+
+```text
+5. Dropping strong actor reference...
+6. Checking weak reference after dropping strong reference:
+   Weak reference is_alive: false
+   Failed to upgrade weak reference - actor is no longer available
+7. Waiting for the actor's result...
+   Actor stopped with result: Completed { actor: PingActor { name: "TestActor", ping_count: 3 }, killed: false }
+8. Final weak reference check:
+   Weak reference is_alive: false
+   Expected: weak reference cannot be upgraded after actor termination
 ```

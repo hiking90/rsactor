@@ -1,63 +1,37 @@
 # Kill Demo
 
-This example demonstrates the difference between graceful stop and immediate kill, and how to inspect `ActorResult` after termination.
+An actor that is terminated with `kill()`, and the `ActorResult` that its join handle returns afterwards. The example shows only the kill path; `stop()` appears in the other examples.
 
-## Key Concepts
+## What to look at
 
-- **`stop()`**: Graceful shutdown — allows current message processing to finish, then calls `on_stop(killed: false)`
-- **`kill()`**: Immediate termination — calls `on_stop(killed: true)` without waiting for pending messages
-- **`ActorResult`**: Inspect how the actor terminated (completed vs failed, stopped vs killed)
+- `DemoActor::on_stop` receives `killed: bool`. It is `true` here because the actor ends through `kill()`; after `stop()`, or after the last `ActorRef` is dropped, it is `false`.
+- `actor_ref.kill()` is not `async` and does not wait. It queues a kill signal that the actor reads the next time it checks its control signals. A handler that is running finishes first, and messages still in the mailbox are discarded instead of handled. A kill has no effect once a graceful stop is in progress.
+- `join_handle.await?` waits until the actor's task has ended, `on_stop` included.
+- `main` matches on both variants. `ActorResult::Completed { actor, killed }` returns the actor value with `killed: true`: a killed actor whose `on_stop` returns `Ok` still completes. `ActorResult::Failed { failure, killed }` is the outcome when `on_start`, `on_idle` or `on_stop` returns an error; `failure.error()`, `failure.phase()` and `failure.actor()` describe it.
 
-## Code Walkthrough
+## Source
 
-### Actor with on_stop
+`examples/kill_demo.rs`, without its license header:
 
-```rust
-use rsactor::{message_handlers, Actor, ActorRef, ActorWeak};
-
-#[derive(Debug)]
-struct DemoActor {
-    name: String,
-}
-
-impl Actor for DemoActor {
-    type Args = String;
-    type Error = anyhow::Error;
-
-    async fn on_start(args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
-        tracing::info!("DemoActor '{}' (id: {}) started!", args, actor_ref.identity());
-        Ok(DemoActor { name: args })
-    }
-
-    async fn on_stop(&mut self, actor_ref: &ActorWeak<Self>, killed: bool) -> Result<(), Self::Error> {
-        let status = if killed { "killed" } else { "stopped" };
-        tracing::info!("DemoActor '{}' (id: {}) {}", self.name, actor_ref.identity(), status);
-        Ok(())
-    }
-}
-```
-
-### Inspecting ActorResult
-
-```rust
-let (actor_ref, join_handle) = rsactor::spawn::<DemoActor>("TestActor".to_string());
-
-// Kill the actor
-actor_ref.kill()?;
-
-// Inspect the result
-match join_handle.await? {
-    rsactor::ActorResult::Completed { actor, killed } => {
-        println!("Actor '{}' completed. Killed: {}", actor.name, killed);
-    }
-    rsactor::ActorResult::Failed { error, phase, killed, .. } => {
-        println!("Actor failed: {}. Phase: {:?}, Killed: {}", error, phase, killed);
-    }
-}
+```rust,ignore
+{{#include ../../../examples/kill_demo.rs:4:}}
 ```
 
 ## Running
 
 ```bash
 cargo run --example kill_demo
+```
+
+Without the log lines the output is:
+
+```text
+=== Kill Termination Demo ===
+
+Response: KillTestActor pong!
+Calling kill() on the actor...
+Waiting for actor to terminate...
+Actor 'KillTestActor' completed. Killed: true
+
+=== Demo Complete ===
 ```

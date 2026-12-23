@@ -8,9 +8,9 @@
 //! 2. Send data from the actor to the sync task using tokio channels
 //! 3. Send data from the sync task back to the actor using actor messages with the blocking API
 //!
-//! IMPORTANT: The blocking functions (blocking_ask and blocking_tell) are specifically designed
-//! to be used within tokio::task::spawn_blocking tasks where a Tokio runtime is accessible.
-//! They are NOT intended for use in general synchronous code or threads created with std::thread::spawn.
+//! The blocking functions (blocking_ask and blocking_tell) can be called from any thread that is
+//! allowed to block: a tokio::task::spawn_blocking thread, as here, or a thread created with
+//! std::thread::spawn. They do not need a Tokio runtime on the calling thread.
 
 use anyhow::Result;
 use rsactor::{message_handlers, Actor, ActorRef};
@@ -76,9 +76,9 @@ impl Actor for SyncDataProcessorActor {
 
         // Spawn a BLOCKING background task using tokio's spawn_blocking
         // This will run in the tokio threadpool for blocking tasks
-        // IMPORTANT: The _blocking methods of ActorRef are specifically designed to be used
-        // within tokio::task::spawn_blocking tasks, where a tokio runtime is available
-        // but we're in a blocking context
+        // The blocking_* methods of ActorRef may be called from any thread that is allowed
+        // to block. A spawn_blocking thread is one; a thread driving a current_thread
+        // runtime is not, and a call there panics when it has to wait
         let handle = task::spawn_blocking(move || {
             info!("Synchronous background task started");
 
@@ -97,8 +97,8 @@ impl Actor for SyncDataProcessorActor {
                 // Send the data to our actor using blocking_tell
                 debug!("Sync task sending value {raw_value:.2} to actor");
 
-                // Use blocking_tell which is designed for tokio blocking contexts
-                // Note: This requires access to a tokio runtime, which is available inside spawn_blocking
+                // blocking_tell returns at once while the mailbox has room and waits on this
+                // thread when it is full. `None` puts no time limit on that wait
                 if let Err(e) = task_actor_ref.blocking_tell(
                     ProcessedData {
                         value: raw_value,
@@ -269,7 +269,7 @@ async fn main() -> Result<()> {
     println!("Stopping actor...");
     actor_ref.stop().await;
 
-    // Wait for the actor to finish (this will also wait for the background task)
+    // Wait for the actor to finish (the background task is joined below)
     let result = join_handle.await?;
 
     match result {

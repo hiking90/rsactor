@@ -146,8 +146,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("7. Testing error handling...");
     match actor_ref.ask(FailingMessage).await {
-        Ok(response) => println!("Unexpected success: {response:?}"),
-        Err(e) => println!("Error handled correctly: {e}\n"),
+        Ok(reply) => println!("The handler's Result arrived as the reply: {reply:?}\n"),
+        Err(e) => println!("ask returned an error: {e}\n"),
     }
 
     println!("8. Testing tell with timeout...");

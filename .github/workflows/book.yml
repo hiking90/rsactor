@@ -1,13 +1,23 @@
 name: Deploy Book
 
-# Build and deploy mdBook to GitHub Pages
-# Triggers on book content changes pushed to main branch
+# Build the mdBook, and deploy it to GitHub Pages from the main branch.
+# A pull request only builds. The example pages include files from examples/,
+# so a change there triggers the workflow as well. docs/ is listed for the
+# book pages that are to include docs/ pages.
 
 on:
   push:
     branches: ["main"]
     paths:
       - "book/**"
+      - "docs/**"
+      - "examples/**"
+      - ".github/workflows/book.yml"
+  pull_request:
+    paths:
+      - "book/**"
+      - "docs/**"
+      - "examples/**"
       - ".github/workflows/book.yml"
   workflow_dispatch:
 
@@ -16,9 +26,12 @@ permissions:
   pages: write
   id-token: write
 
+# Deployments share the "pages" group and are never cancelled. A pull request
+# gets a group of its own: in a shared group, a queued pull request build
+# would replace a queued deployment.
 concurrency:
-  group: "pages"
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('book-{0}', github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -31,22 +44,26 @@ jobs:
       - name: Setup mdBook
         uses: peaceiris/actions-mdbook@v2
         with:
-          mdbook-version: 'latest'
+          # Pinned: dependabot does not update this value.
+          mdbook-version: '0.5.4'
 
       - name: Build book
         working-directory: book
         run: mdbook build
 
       - name: Setup Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v6
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
         with:
           path: book/book
 
   deploy:
     name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     environment:

@@ -128,13 +128,13 @@ async fn main() -> Result<()> {
 
     // Signal the actor to stop gracefully.
     // The actor will process any remaining messages in its mailbox before stopping.
-    println!("Sending StopGracefully message to actor.",);
-    actor_ref.stop().await; // Corrected method name
+    println!("Stopping the actor.");
+    actor_ref.stop().await;
 
     // Wait for the actor's task to complete.
-    // `join_handle.await` returns a Result containing a tuple:
-    // - The actor instance (allowing access to its final state).
-    // - The ActorResult indicating completion state and returned actor.
+    // `join_handle.await` returns `Result<ActorResult<MyActor>, JoinError>`:
+    // - `Completed` carries the actor instance (allowing access to its final state).
+    // - `Failed` carries the failure, and the actor when one is still available.
     println!("Waiting for actor to stop...");
     let result = join_handle.await?;
     // Successfully retrieved the actor result.

@@ -18,16 +18,6 @@ book/src/creating_actors/blocking_task_actors.md
 book/src/error_handling.md
 book/src/error_handling/actor_result.md
 book/src/examples/actor_with_timeout.md
-book/src/examples/ask_join.md
-book/src/examples/async_worker.md
-book/src/examples/basic.md
-book/src/examples/blocking_task.md
-book/src/examples/dining_philosophers.md
-book/src/examples/handler_demo.md
-book/src/examples/kill_demo.md
-book/src/examples/metrics.md
-book/src/examples/tracing.md
-book/src/examples/weak_references.md
 book/src/faq.md
 book/src/getting_started.md
 book/src/macros.md

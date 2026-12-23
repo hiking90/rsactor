@@ -1,240 +1,40 @@
 # Async Worker
 
-This example demonstrates a more complex actor interaction pattern where one actor (Requester) delegates asynchronous work to another actor (Worker). The Worker actor spawns async tasks to process requests and sends results back to the Requester.
+Two actors: `RequesterActor` hands tasks to `WorkerActor`, the worker runs each task in a spawned Tokio task, and the task sends the result back to the requester as a message. The example shows how an actor starts long work without holding up its own mailbox, and how the result returns to the actor that asked for it.
 
-## Overview
+## What to look at
 
-The async worker pattern is useful when you need:
-- **Work delegation** between actors
-- **Parallel processing** of multiple requests
-- **Async task management** within actors
-- **Bidirectional communication** between actors
+- `RequesterActor` takes the worker's `ActorRef<WorkerActor>` as its `Args` and keeps it in `worker_ref`.
+- `RequesterActor::handle_request_work` sends `ProcessTask` to the worker with `tell`. The message carries `requester: ActorRef<RequesterActor>`, a clone of the handler's own `actor_ref`, which is the address the result is sent to.
+- `WorkerActor::handle_process_task` moves the message's fields into `tokio::spawn` and returns. The handler does not await the work, so the worker takes the next `ProcessTask` while earlier tasks are still running. The five tasks of this run sleep one to three seconds each and overlap.
+- The spawned task ends with `requester.tell(WorkCompleted { task_id, result })`. The result arrives at `RequesterActor::handle_work_completed` as an ordinary message, in completion order and not in request order.
+- `handle_get_results` returns `Vec<String>`. `main` reads it with `requester_ref.ask(GetResults)` after sleeping six seconds, which is longer than the slowest task.
+- `main` stops both actors and awaits both join handles. Neither actor tracks the spawned tasks, so nothing waits for them: `main` relies on the six-second sleep. The `Err` arm around `requester.tell` is where a result that came after the requester had stopped would be reported.
 
-## Architecture
+## Source
 
-```
-RequesterActor ──[RequestWork]──> WorkerActor
-      ↑                              │
-      │                              ↓
-      └──[WorkResult]──────── [spawns async task]
-```
+`examples/actor_async_worker.rs`:
 
-### Key Components
-
-1. **RequesterActor**: Initiates work requests and handles results
-2. **WorkerActor**: Receives requests, spawns async tasks, and sends back results
-3. **Async Tasks**: Background tasks that perform the actual work
-
-## Implementation
-
-### Message Types
-
-```rust
-// Message to request work from Worker
-struct RequestWork {
-    task_id: usize,
-    data: String,
-}
-
-// Message containing work results
-struct WorkResult {
-    task_id: usize,
-    result: String,
-}
+```rust,ignore
+{{#include ../../../examples/actor_async_worker.rs}}
 ```
 
-### RequesterActor
-
-```rust
-struct RequesterActor {
-    worker_ref: ActorRef<WorkerActor>,
-    received_results: Vec<String>,
-}
-
-impl Actor for RequesterActor {
-    type Args = ActorRef<WorkerActor>;
-    type Error = anyhow::Error;
-
-    async fn on_start(args: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
-        println!("RequesterActor started");
-        Ok(RequesterActor {
-            worker_ref: args,
-            received_results: Vec::new(),
-        })
-    }
-}
-
-impl Message<RequestWork> for RequesterActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: RequestWork, actor_ref: &ActorRef<Self>) -> Self::Reply {
-        println!("RequesterActor sending work request for task {}", msg.task_id);
-
-        // Send request to the worker actor
-        let requester = actor_ref.clone();
-        let work_msg = ProcessTask {
-            task_id: msg.task_id,
-            data: msg.data,
-            callback: requester,
-        };
-
-        if let Err(e) = self.worker_ref.tell(work_msg).await {
-            eprintln!("Failed to send work to worker: {}", e);
-        }
-    }
-}
-
-impl Message<WorkResult> for RequesterActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: WorkResult, _: &ActorRef<Self>) -> Self::Reply {
-        println!("RequesterActor received result for task {}: {}",
-                 msg.task_id, msg.result);
-        self.received_results.push(msg.result);
-    }
-}
-```
-
-### WorkerActor
-
-```rust
-struct WorkerActor {
-    active_tasks: usize,
-}
-
-impl Actor for WorkerActor {
-    type Args = ();
-    type Error = anyhow::Error;
-
-    async fn on_start(_: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
-        println!("WorkerActor started");
-        Ok(WorkerActor { active_tasks: 0 })
-    }
-}
-
-impl Message<ProcessTask> for WorkerActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: ProcessTask, _: &ActorRef<Self>) -> Self::Reply {
-        self.active_tasks += 1;
-        println!("WorkerActor processing task {} (active: {})",
-                 msg.task_id, self.active_tasks);
-
-        let task_id = msg.task_id;
-        let data = msg.data;
-        let callback = msg.callback;
-
-        // Spawn an async task to do the work
-        tokio::spawn(async move {
-            // Simulate some async work (e.g., network request, database query)
-            tokio::time::sleep(Duration::from_millis(100 + task_id as u64 * 50)).await;
-
-            let result = format!("Processed: {}", data);
-            println!("Task {} completed with result: {}", task_id, result);
-
-            // Send result back to requester
-            let work_result = WorkResult { task_id, result };
-            if let Err(e) = callback.tell(work_result).await {
-                eprintln!("Failed to send result back: {}", e);
-            }
-        });
-
-        self.active_tasks -= 1;
-    }
-}
-```
-
-## Key Patterns Demonstrated
-
-### 1. **Actor-to-Actor Communication**
-- Requester sends work requests to Worker
-- Worker sends results back to Requester
-- Bidirectional message flow
-
-### 2. **Async Task Spawning**
-- Worker spawns `tokio::spawn` tasks for parallel processing
-- Tasks run independently of the actor's message processing loop
-- Results are sent back via actor references
-
-### 3. **Callback Pattern**
-- Work requests include a callback reference (ActorRef)
-- Spawned tasks use the callback to return results
-- Enables loose coupling between work requesters and processors
-
-### 4. **State Management**
-- Each actor maintains its own state independently
-- Worker tracks active tasks
-- Requester accumulates results
-
-## Benefits
-
-### **Scalability**
-- Multiple work requests can be processed in parallel
-- Worker actor doesn't block while tasks are running
-- Easy to scale by adding more worker actors
-
-### **Fault Isolation**
-- Failed tasks don't crash the actors
-- Actor supervision can restart failed workers
-- Error handling is isolated per task
-
-### **Resource Management**
-- Tasks are managed by Tokio's runtime
-- Automatic cleanup when tasks complete
-- Can implement backpressure by limiting concurrent tasks
-
-## Usage Example
-
-```rust
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Spawn worker actor
-    let (worker_ref, worker_handle) = rsactor::spawn::<WorkerActor>(());
-
-    // Spawn requester actor with worker reference
-    let (requester_ref, requester_handle) = rsactor::spawn::<RequesterActor>(worker_ref);
-
-    // Send multiple work requests
-    for i in 0..5 {
-        let request = RequestWork {
-            task_id: i,
-            data: format!("Task data {}", i),
-        };
-        requester_ref.tell(request).await?;
-
-        // Small delay between requests
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    // Let the work complete
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    // Cleanup
-    requester_ref.stop().await?;
-    worker_ref.stop().await?;
-
-    Ok(())
-}
-```
-
-## Running the Example
+## Running
 
 ```bash
 cargo run --example actor_async_worker
 ```
 
-You'll see output showing:
-- Work requests being sent
-- Tasks being processed in parallel
-- Results being received back
-- Task completion timing
+The run takes about six seconds. The results are listed in the order the tasks finished:
 
-## When to Use This Pattern
+```text
+All received results:
+1: Result of task 3 with data 'Task data 3' (took 1s)
+2: Result of task 4 with data 'Task data 4' (took 2s)
+3: Result of task 1 with data 'Task data 1' (took 2s)
+4: Result of task 2 with data 'Task data 2' (took 3s)
+5: Result of task 5 with data 'Task data 5' (took 3s)
+Example completed successfully
+```
 
-- **API Gateways**: Distribute requests to worker services
-- **Data Processing**: Parallel processing of data batches
-- **I/O Operations**: Handle multiple network/database requests
-- **Background Jobs**: Queue and process background tasks
-- **Microservices**: Inter-service communication patterns
-
-This pattern demonstrates how actors can coordinate complex asynchronous workflows while maintaining clean separation of concerns and fault tolerance.
+Tasks that sleep for the same time can swap places from run to run.
