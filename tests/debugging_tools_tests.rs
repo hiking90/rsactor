@@ -460,65 +460,9 @@ async fn test_dead_letter_reply_dropped() {
     );
 }
 
-#[tokio::test]
-async fn test_dead_letter_timeout_while_stopping() {
-    // Test: a timed send waiting for mailbox admission when the actor stops,
-    // well before its deadline. The runtime closes the mailbox before draining
-    // it (`discard_queued_messages`), so the waiting send is never admitted:
-    // it fails with `Error::Send` and records an ActorStopped dead letter.
-    let initial = rsactor::dead_letter_count();
-
-    #[derive(Actor)]
-    struct RaceActor {
-        gate: Gate,
-    }
-
-    struct RacePing;
-
-    #[rsactor::message_handlers]
-    impl RaceActor {
-        #[handler]
-        async fn handle(&mut self, _: RacePing, _: &ActorRef<Self>) {
-            self.gate.pass().await;
-        }
-    }
-
-    let gate = Gate::default();
-    let (actor_ref, handle) =
-        rsactor::spawn_with_mailbox_capacity::<RaceActor>(RaceActor { gate: gate.clone() }, 1);
-
-    // Occupy the handler, then fill the single mailbox slot so the timed send
-    // below has to wait for admission.
-    actor_ref.tell(RacePing).await.unwrap();
-    gate.wait_started().await;
-    actor_ref.tell(RacePing).await.unwrap();
-
-    let actor_clone = actor_ref.clone();
-    let timeout_handle = tokio::spawn(async move {
-        actor_clone
-            .tell_with_timeout(RacePing, Duration::from_secs(30))
-            .await
-    });
-
-    // Give the timed send a chance to start waiting. Not required for the
-    // assertions: a send issued after the mailbox closed fails the same way.
-    tokio::time::sleep(Duration::from_millis(10)).await;
-
-    // `stop()` would queue behind the full mailbox; kill() uses its own channel.
-    kill_and_release(&actor_ref, handle, &gate).await;
-
-    let result = timeout_handle.await.unwrap();
-    assert!(
-        matches!(result, Err(rsactor::Error::Send { .. })),
-        "expected Send error from the closed mailbox, got {result:?}"
-    );
-    // The `RacePing` in the mailbox slot is one dead letter
-    // (`DiscardedAtShutdown`), the pending send is another.
-    assert!(
-        rsactor::dead_letter_count() >= initial + 2,
-        "Dead letter should be recorded when the pending send fails"
-    );
-}
+// NOTE: test_dead_letter_timeout_while_stopping was moved to
+// tests/dead_letter_pending_send_test.rs to run in a separate process — it
+// asserts the exact number of dead letters, which another test's records would change.
 
 #[tokio::test]
 async fn test_dead_letter_blocking_ask_reply_dropped() {
