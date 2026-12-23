@@ -226,24 +226,16 @@ impl std::fmt::Display for DeadLetterReason {
 ///   `"tell"` there — filtering shutdown records by a `blocking_*` label finds
 ///   nothing.
 ///
-/// # Type Parameters
-///
-/// * `M` - The message type (used for logging the type name)
+/// * `message_type` - The type name of the message. Every caller is
+///   type-erased: the send paths get the name from the public generic method
+///   that boxed the message, the shutdown drain from
+///   `PayloadHandler::message_type_name`.
 ///
 /// # Why `#[cold]`?
 ///
 /// Dead letters are exceptional paths - they occur when something goes wrong.
 /// The `#[cold]` attribute hints to the compiler that this function is rarely
 /// called, allowing better optimization of the hot path (successful message delivery).
-#[cold]
-pub(crate) fn record<M>(identity: Identity, reason: DeadLetterReason, operation: Operation) {
-    record_erased(identity, reason, operation, std::any::type_name::<M>());
-}
-
-/// Type-erased variant of [`record`] for call sites that no longer have the
-/// concrete message type — e.g. the shutdown drain, which only holds a
-/// `Box<dyn PayloadHandler>` and obtains the type name through
-/// `PayloadHandler::message_type_name`.
 #[cold]
 pub(crate) fn record_erased(
     identity: Identity,

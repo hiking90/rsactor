@@ -162,6 +162,25 @@ groups separately. This release needs Rust 1.85.
   | collections of a type of their own | `release` + `strip = true` | 4.37 MB | 2.43 MB |
   | collections of a type of their own | + `lto = "fat"`, `codegen-units = 1` | 1.69 MB | 1.21 MB |
 
+  The same holds for the timeout, priority and `blocking_*` send methods: each
+  keeps only the boxing of the message and the unboxing of the reply per actor
+  and message type, and the rest is compiled once. Measured as the size one
+  (actor, message) pair adds for one method, on a program with 64 pairs (macOS
+  arm64, rustc 1.99, `tokio` 1.55.0), before and after that change:
+
+  | method | `release` + `strip = true` | + `lto = "fat"`, `codegen-units = 1` |
+  |---|---|---|
+  | `tell_with_timeout` | 2.0 KB → 0.9 KB | 1.2 KB → 0.8 KB |
+  | `ask_with_timeout` | 3.8 KB → 1.1 KB | 2.9 KB → 0.9 KB |
+  | `tell_priority` | 2.4 KB → 1.1 KB | 1.2 KB → 1.1 KB |
+  | `ask_priority` | 4.1 KB → 1.3 KB | 3.3 KB → 1.0 KB |
+  | `blocking_tell` | 10.8 KB → 1.7 KB | 1.7–1.9 KB → 0.5–0.8 KB |
+  | `blocking_ask` | 17.1 KB → 2.2 KB | 4.2–5.1 KB → 0.6–0.9 KB |
+  | `blocking_tell_priority` | 7.1 KB → 1.7 KB | 2.0 KB → 0.8 KB |
+  | `blocking_ask_priority` | 12.1 KB → 2.0 KB | 5.7 KB → 1.0 KB |
+
+  The two values of a range are a call without and with a timeout.
+
 - **`ActorRef<T>` is one pointer** (was 56 bytes on 64-bit targets, 64 with the
   `metrics` feature), and a clone increments one reference count. With `metrics`,
   handling a message takes one atomic increment and decrement less.
