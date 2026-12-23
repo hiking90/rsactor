@@ -2595,12 +2595,31 @@ mod tests {
     // reference-count increment.
     #[test]
     fn references_keep_auto_traits_and_actor_ref_is_one_pointer() {
-        fn assert_auto_traits<
-            R: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
-        >() {
-        }
+        fn assert_auto_traits<R: Send + Sync + Unpin>() {}
         assert_auto_traits::<ActorRef<NotSync>>();
         assert_auto_traits::<ActorWeak<NotSync>>();
+
+        // Unwind safety is not a fixed property of the references: they have it
+        // from tokio's channel, which gained it in tokio 1.40, a version above
+        // the manifest's minimum. So it is compared with the channel's.
+        //
+        // `Probe::<T>::UNWIND_SAFE` is the inherent constant when `T` is unwind
+        // safe and the trait's default otherwise.
+        trait NotUnwindSafe {
+            const UNWIND_SAFE: bool = false;
+        }
+        impl<T: ?Sized> NotUnwindSafe for T {}
+        struct Probe<T: ?Sized>(PhantomData<T>);
+        impl<T: ?Sized + std::panic::UnwindSafe + std::panic::RefUnwindSafe> Probe<T> {
+            const UNWIND_SAFE: bool = true;
+        }
+        // The probe tells the two cases apart, whichever of them the channel is.
+        const { assert!(<Probe<u8>>::UNWIND_SAFE && !<Probe<&mut u8>>::UNWIND_SAFE) };
+
+        let channel = <Probe<mpsc::Sender<()>>>::UNWIND_SAFE;
+        assert_eq!(<Probe<ActorRef<NotSync>>>::UNWIND_SAFE, channel);
+        assert_eq!(<Probe<ActorWeak<NotSync>>>::UNWIND_SAFE, channel);
+
         assert_eq!(
             std::mem::size_of::<ActorRef<NotSync>>(),
             std::mem::size_of::<usize>()

@@ -14,16 +14,27 @@ keywords = ["actor", "rust", "framework"]
 
 [workspace.dependencies]
 tokio = { version = "1.22", features = ["macros", "rt-multi-thread", "sync", "time"] }
-tokio-stream = { version = "0.1", features = ["time"] }
-anyhow = "1.0"
-futures = "0.3"
+# Each requirement names a version the `Minimal Versions` CI jobs build with.
+# The ones that only tests and examples use (`tokio-stream`, `anyhow`, `rand`,
+# `tracing-subscriber`, `log`) are versions the tests are known to pass with,
+# not the oldest that would work.
+#
+# `tokio-stream` 0.1.19 and later need `tokio` 1.38, so a higher requirement
+# here does not resolve together with the `tokio` minimum.
+tokio-stream = { version = "0.1.14", features = ["time"] }
+anyhow = "1.0.104"
+# Every `futures-util` release before 0.3.31 is yanked.
+futures = "0.3.31"
 rand = "0.10"
-proc-macro2 = "1.0"
-quote = "1.0"
+# `syn` 3.0.0 requires these two versions.
+proc-macro2 = "1.0.91"
+quote = "1.0.35"
 syn = { version = "3.0", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = "0.3"
-log = "0.4"
+# 0.1.36 is the first release that requires `tracing-core` 0.1.29, which has
+# the `Value` implementation for `u128` that the `timeout_ms` fields use.
+tracing = "0.1.36"
+tracing-subscriber = "0.3.23"
+log = "0.4.35"
 
 [package]
 name = "rsactor"
@@ -74,7 +85,7 @@ deadlock-detection = []  # Runtime deadlock detection for ask cycles (panics on 
 tokio.workspace = true
 rsactor-derive = { version = "0.18", path = "rsactor-derive" }
 tracing.workspace = true  # Now REQUIRED (was optional) - provides logging infrastructure
-futures = "0.3"
+futures.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

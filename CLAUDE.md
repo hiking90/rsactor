@@ -29,6 +29,7 @@ The root manifest is a package without `default-members`, so the commands above 
 ### Security and Dependencies
 - `cargo audit` - Run security audit (requires cargo-audit installation)
 - `cargo update` - Resolves against the workspace MSRV: `.cargo/config.toml` enables MSRV-aware resolution, so dependency versions requiring a newer compiler than `rust-version` are not selected (needs cargo 1.84+, which every toolchain at or above the MSRV satisfies)
+- A change to a dependency requirement is checked by the two `Minimal Versions` CI jobs. To reproduce the test job: `cargo +nightly generate-lockfile -Z direct-minimal-versions`, then `cargo test --locked -p rsactor -p rsactor-derive --all-features`, then `git checkout Cargo.lock`. A dev-dependency requirement must stay resolvable together with the `tokio` minimum (`tokio-stream` 0.1.19 and later need `tokio` 1.38)
 
 ## Repository Architecture
 
