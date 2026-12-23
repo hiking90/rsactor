@@ -196,6 +196,87 @@ jobs:
         env:
           RSACTOR_SHUTDOWN_RACE_SECS: 20
 
+  # Tests with every direct dependency at the oldest version the manifests
+  # allow. Transitive dependencies stay at their newest: resolving those to
+  # their minimum as well breaks dev-dependencies whose own requirements are
+  # too low. `minimal-all` covers the transitive side for the library.
+  #
+  # Both jobs resolve with a nightly cargo, the only one that has the flags,
+  # and compile with stable.
+  minimal-direct:
+    name: Minimal Versions (tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Only resolves; stable stays the default toolchain.
+      - name: Install nightly cargo
+        run: rustup toolchain install nightly --profile minimal --no-self-update
+
+      # Before the cache step, whose key is a hash of Cargo.lock.
+      - name: Resolve direct dependencies to their minimum
+        run: cargo +nightly generate-lockfile -Z direct-minimal-versions
+
+      - name: Cache cargo dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-minimal-direct-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run tests
+        run: cargo test --locked -p rsactor -p rsactor-derive --all-features
+
+      - name: Race send paths against shutdown
+        run: cargo test --locked --release --lib --test shutdown_race_tests -- --nocapture
+        env:
+          RSACTOR_SHUTDOWN_RACE_SECS: 20
+
+  # Compiles the library with every dependency, transitive ones included, at
+  # the oldest version the manifests allow. Dev-dependencies are removed first:
+  # they raise shared transitive dependencies and hide a requirement that is
+  # too low.
+  minimal-all:
+    name: Minimal Versions (build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nightly cargo
+        run: rustup toolchain install nightly --profile minimal --no-self-update
+
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@cargo-hack
+
+      - name: Remove dev-dependencies
+        run: cargo hack --remove-dev-deps --workspace
+
+      # Both flags: with `-Z minimal-versions` alone the resolver may raise a
+      # direct dependency above its requirement instead of failing.
+      - name: Resolve every dependency to its minimum
+        run: cargo +nightly generate-lockfile -Z minimal-versions -Z direct-minimal-versions
+
+      - name: Check the library
+        run: |
+          cargo check --locked -p rsactor -p rsactor-derive
+          for feature in tracing log metrics deadlock-detection test-utils; do
+            cargo check --locked -p rsactor --features "$feature"
+          done
+          cargo check --locked -p rsactor --all-features
+
   # Android cross-compilation test
   android:
     name: Android Cross-compilation
@@ -374,7 +455,7 @@ jobs:
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [quality, security, test, shutdown-race, android, docs, coverage]
+    needs: [quality, security, test, shutdown-race, minimal-direct, minimal-all, android, docs, coverage]
     if: always()
     steps:
       - name: Check all jobs
@@ -393,6 +474,14 @@ jobs:
           fi
           if [[ "${{ needs.shutdown-race.result }}" != "success" ]]; then
             echo "Shutdown race tests failed"
+            exit 1
+          fi
+          if [[ "${{ needs.minimal-direct.result }}" != "success" ]]; then
+            echo "Tests with minimal direct dependency versions failed"
+            exit 1
+          fi
+          if [[ "${{ needs.minimal-all.result }}" != "success" ]]; then
+            echo "Build with minimal dependency versions failed"
             exit 1
           fi
           if [[ "${{ needs.android.result }}" != "success" ]]; then
