@@ -139,8 +139,13 @@ jobs:
   # Races every send path against actor shutdown, looking for leaked messages
   # and callers that never return. The test suite above runs the same tests for
   # one second each; finding a rare interleaving takes longer and is likelier in
-  # an optimized build. macOS runners are arm64, whose memory ordering is weaker
-  # than x86-64's.
+  # an optimized build.
+  #
+  # The second entry runs on arm64, whose memory ordering is weaker than
+  # x86-64's. It is a Linux runner because jobs for the hosted macOS runners,
+  # which are arm64 as well, were repeatedly cancelled without being assigned a
+  # runner. arm64 Linux has no `-latest` label: this one names the Ubuntu version
+  # that `ubuntu-latest` stands for and is raised by hand.
   #
   # The third entry replaces the locked tokio with 1.52.2. In that version, as in
   # several others the manifest allows, `try_recv` on a closed channel returns
@@ -154,7 +159,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-          - os: macos-latest
+          - os: ubuntu-26.04-arm
           - os: ubuntu-latest
             tokio: "1.52.2"
     steps:
@@ -177,9 +182,11 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-shutdown-race-cargo-${{ hashFiles('**/Cargo.lock') }}
+          # `runner.arch` keeps the x86-64 and the arm64 entry, both Linux, from
+          # sharing a `target/`.
+          key: ${{ runner.os }}-${{ runner.arch }}-shutdown-race-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-shutdown-race-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-shutdown-race-cargo-
 
       - name: Race send paths against shutdown
         run: cargo test --release --lib --test shutdown_race_tests -- --nocapture
