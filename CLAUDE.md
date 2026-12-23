@@ -9,6 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `cargo test --all-features` - Run tests with all features enabled
 - `cargo test --example <name>` - Test a specific example
 - `cargo run --example <name> --features tracing` - Run example with tracing enabled
+- `cargo test -p rsactor-doctest` - Compile the Rust code blocks of `book/src`, `docs/` and `README.md` as doctests and check those pages against the rules in `rsactor-doctest/README.md`. Run it after changing one of those pages or the public API. A failure named `pages::docs_metrics__L64` is the block whose fence opens at line 64 of `docs/metrics.md`. A block that shows only a few lines gets its imports, types and async context from a `<!-- doctest … -->` comment above it: the comment's code surrounds every later Rust block of the page, with the block at the line that holds only `{block}`. `rust,ignore` needs `<!-- doctest-ignore: reason -->` on the line above the fence. Pages listed in `rsactor-doctest/pending.txt` are skipped; remove a page from the list when converting it
 
 ### Code Quality
 - `cargo fmt` - Format all code
@@ -18,7 +19,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Before committing:** Always run `cargo fmt` and `cargo clippy --all-targets --all-features -- -D warnings` to ensure CI passes.
 
-The root manifest is a package without `default-members`, so the commands above cover only `rsactor`. For the graph tool also run `cargo clippy -p rsactor-graph --all-targets -- -D warnings` and `cargo test -p rsactor-graph`. Its example snapshots are regenerated with `RSACTOR_GRAPH_BLESS=1 cargo test -p rsactor-graph --test examples`; review the diff before committing. A change to the rsactor API (send methods, spawn functions, handler traits, public names) may need the matching lists in `rsactor-graph/src/calls.rs` and `rsactor-graph/src/resolve.rs` updated.
+The root manifest is a package without `default-members`, so the commands above cover only `rsactor`. For the graph tool also run `cargo clippy -p rsactor-graph --all-targets -- -D warnings` and `cargo test -p rsactor-graph`. Its example snapshots are regenerated with `RSACTOR_GRAPH_BLESS=1 cargo test -p rsactor-graph --test examples`; review the diff before committing. A change to the rsactor API (send methods, spawn functions, handler traits, public names) may need the matching lists in `rsactor-graph/src/calls.rs` and `rsactor-graph/src/resolve.rs` updated. The doctest harness has its own lint step as well: `cargo clippy -p rsactor-doctest --all-targets -- -D warnings`.
 
 ### Building and Examples
 - `cargo build --all-features` - Build with all features
@@ -46,6 +47,11 @@ The root manifest is a package without `default-members`, so the commands above 
 - CLI that parses an rsactor application with `syn` (no type inference) and draws its actors, handled messages, holds, spawn and send edges as JSON, DOT or SVG (SVG through the external Graphviz `dot`)
 - Not a dependency of `rsactor`; `publish = false`. Usage and output conventions are in `rsactor-graph/README.md`
 - `tests/fixtures/` holds scanner input that is never compiled
+
+### Documentation Doctest Harness (rsactor-doctest/)
+- `build.rs` reads `book/src/**/*.md`, `docs/*.md` and `README.md` and writes one module per Rust code block, with the block as the module's doctest; `src/scan.rs` is the page reader and holds the unit tests
+- Not a dependency of `rsactor`; `publish = false`. Every crate a code block may use is one of its dev-dependencies
+- The context comment syntax and the page rules are in `rsactor-doctest/README.md`
 
 ### Key Design Patterns
 
