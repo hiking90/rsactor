@@ -41,12 +41,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Shared prefix for every deadlock-detection panic message.
 ///
-/// The slow-path blocking helper (`run_blocking_with_runtime` in
-/// [`crate::actor_ref`]) re-raises a deadlock panic across its dedicated-thread
-/// boundary by matching the caught panic text against this prefix. That match
-/// and every `panic!` that must satisfy it are therefore a single contract:
-/// route them all through this constant so editing one message can never
-/// silently downgrade the immediate-panic guarantee to an `Error::Runtime`.
+/// The cycle panic in this module and the self-send panic in
+/// [`crate::actor_ref`] both start with it, and the documentation shows it as
+/// the text to look for. Route every such `panic!` through this constant, so
+/// that editing one message cannot make the two differ.
 pub(crate) const DEADLOCK_PANIC_PREFIX: &str = "Deadlock detected";
 
 tokio::task_local! {

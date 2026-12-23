@@ -738,8 +738,7 @@ async fn spawn_parked_with_full_priority_slot() -> (
 
 // Verify that the blocking priority variants can be called directly from an
 // async context on a multi-thread runtime. When they have to wait, the calling
-// thread does so inside block_in_place instead of spawning a separate thread
-// and runtime.
+// thread does so inside block_in_place.
 
 // blocking_tell_priority waits only when the priority slot is full. The runtime
 // has a single worker so that the call is certain to find it full: the worker
@@ -779,8 +778,8 @@ async fn blocking_ask_priority_from_async_multi_thread_context() {
 }
 
 // On a current_thread runtime, blocking_*_priority cannot wait with
-// block_in_place and must fall back to spawning a dedicated thread with a
-// temporary runtime. These tests pin that behaviour. blocking_ask_priority
+// block_in_place; from a thread that may block it waits on that thread
+// without it. These tests pin that behaviour. blocking_ask_priority
 // always waits, blocking_tell_priority only when the priority slot is full.
 //
 // Invoking from `tokio::task::spawn_blocking` leaves the runtime's sole thread
