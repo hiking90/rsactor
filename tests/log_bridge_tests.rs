@@ -228,7 +228,7 @@ async fn dead_letter_reaches_log_logger() {
 /// and the `log` bridge emits an extra Trace record for each span lifecycle
 /// event. This test asserts the event records above are still distinguishable
 /// from that noise: span records carry the `tracing::span` target, rsactor's
-/// own events do not. The one span with fields, `actor_lifecycle`, is logged
+/// own events do not. A span with fields, such as `actor_lifecycle`, is logged
 /// under rsactor's target when it is created, at Debug level and without the
 /// error text.
 #[tokio::test]
