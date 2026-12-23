@@ -141,19 +141,33 @@ jobs:
   # one second each; finding a rare interleaving takes longer and is likelier in
   # an optimized build. macOS runners are arm64, whose memory ordering is weaker
   # than x86-64's.
+  #
+  # The third entry replaces the locked tokio with 1.52.2. In that version, as in
+  # several others the manifest allows, `try_recv` on a closed channel returns
+  # `Disconnected` while a sender still holds a permit. A shutdown that relies on
+  # that error passes with the locked version and leaks messages with this one.
   shutdown-race:
     name: Shutdown Race
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+          - os: ubuntu-latest
+            tokio: "1.52.2"
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      # Before the cache step, whose key is a hash of Cargo.lock.
+      - name: Pin tokio
+        if: matrix.tokio
+        run: cargo update -p tokio --precise ${{ matrix.tokio }}
 
       - name: Cache cargo dependencies
         uses: actions/cache@v6
@@ -168,7 +182,7 @@ jobs:
             ${{ runner.os }}-shutdown-race-cargo-
 
       - name: Race send paths against shutdown
-        run: cargo test --release --test shutdown_race_tests -- --nocapture
+        run: cargo test --release --lib --test shutdown_race_tests -- --nocapture
         env:
           RSACTOR_SHUTDOWN_RACE_SECS: 20
 
