@@ -21,6 +21,6 @@ This guide will walk you through the core concepts, features, and usage patterns
 *   **Actor Control**: `ActorControl` trait provides type-erased lifecycle management.
 *   **Weak References**: `ActorWeak<T>` prevents circular dependencies without memory leaks.
 *   **Dead Letter Tracking**: Automatic logging of undelivered messages with structured tracing.
-*   **Optional Metrics**: Per-actor performance metrics (message count, processing time, error count) via the `metrics` feature.
+*   **Optional Metrics**: Per-actor performance metrics (message count, processing time) via the `metrics` feature.
 *   **Optional Tracing Instrumentation**: `#[tracing::instrument]` spans for observability via the `tracing` feature.
 *   **Minimal Constraints**: Only `Send` trait required for actor structs, enabling flexible internal state management.

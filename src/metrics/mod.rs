@@ -8,11 +8,12 @@
 //!
 //! # Features
 //!
-//! - **Message count**: Total number of messages processed
-//! - **Processing time**: Average and maximum message processing times
+//! - **Message count**: Number of regular-mailbox messages processed
+//! - **Processing time**: Average and maximum processing times of regular-mailbox messages
 //! - **Priority messages**: Count and processing times for priority-channel messages
+//! - **Idle events**: Count and processing times for `on_idle` calls that returned `Ok`
 //! - **Uptime**: Time elapsed since actor started
-//! - **Last activity**: Timestamp of most recent message processing
+//! - **Last activity**: Timestamp of the last completed message (regular or priority) or idle event
 //!
 //! # Design Principles
 //!

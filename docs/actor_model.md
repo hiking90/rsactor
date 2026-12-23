@@ -208,25 +208,15 @@ async fn main() -> Result<()> {
                 killed
             );
         }
-        rsactor::ActorResult::Failed { actor, error, phase, killed, .. } => {
-            if let Some(actor_state) = actor {
-                println!(
-                    "Main: CounterActor (ID: {}) task failed during phase {:?}. Final state count: {}. Error: {:?}. Killed: {}",
-                    actor_ref.identity(),
-                    phase,
-                    actor_state.count,
-                    error,
-                    killed
-                );
-            } else {
-                println!(
-                    "Main: CounterActor (ID: {}) task failed during phase {:?}. No actor state available. Error: {:?}. Killed: {}",
-                    actor_ref.identity(),
-                    phase,
-                    error,
-                    killed
-                );
-            }
+        rsactor::ActorResult::Failed { failure, killed } => {
+            println!(
+                "Main: CounterActor (ID: {}) task failed during phase {}. Final state count: {:?}. Error: {:?}. Killed: {}",
+                actor_ref.identity(),
+                failure.phase(),
+                failure.actor().map(|actor| actor.count), // `None` if `on_start` failed.
+                failure.error(),
+                killed
+            );
         }
     }
     Ok(())
@@ -242,7 +232,7 @@ In this example:
         - The `SlowTick` event performs no specific action in this example.
         - It returns `Ok(())` on success; returning an `Err` would terminate the actor.
 - Message types `IncrementMsg(u32)` and `GetCountMsg` are defined to interact with the counter.
-- The `#[message_handlers]` macro with `#[handler]` attributes automatically generates `Message` trait implementations and `MessageHandler` trait implementation for these messages.
+- The `#[message_handlers]` macro with `#[handler]` attributes automatically generates a `Message` trait implementation for each of these messages.
 - The `main` function:
     - Spawns the `CounterActor` with `spawn_with_options`, enabling the idle channel via `SpawnOptions::new().with_idle()` (it is off by default, and `subscribe_idle`/`on_idle` only function when it is enabled).
     - Waits briefly to allow the `on_idle` handler to process a few ticks.

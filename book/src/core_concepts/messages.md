@@ -24,7 +24,7 @@ enum CounterCommand {
 For an actor to handle a specific message type `T`, the actor must implement the `Message<T>` trait. This trait defines how the actor processes the message and what kind of reply (if any) it produces.
 
 ```rust
-use rsactor::{Actor, ActorRef, Message, impl_message_handler};
+use rsactor::{Actor, ActorRef, Message};
 use anyhow::Result;
 
 #[derive(Debug)]
@@ -33,6 +33,7 @@ struct DataStore { content: String }
 impl Actor for DataStore {
     type Args = String;
     type Error = anyhow::Error;
+    type IdleEvent = ();
     async fn on_start(initial_content: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(DataStore { content: initial_content })
     }
@@ -59,8 +60,6 @@ impl Message<SetContent> for DataStore {
         self.content = msg.0;
     }
 }
-
-impl_message_handler!(DataStore, [GetContent, SetContent]);
 ```
 
 Key components of the `Message<T>` trait implementation:

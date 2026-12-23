@@ -5,15 +5,18 @@ The `ActorResult<T: Actor>` enum is returned when an actor's lifecycle completes
 It provides detailed information about how the actor terminated.
 
 ```rust
-/// Represents the phase during which an actor failure occurred.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FailurePhase {
-    /// Actor failed during the `on_start` lifecycle hook.
-    OnStart,
-    /// Actor failed during execution in the `on_run` lifecycle hook.
-    OnRun,
-    /// Actor failed during the `on_stop` lifecycle hook.
-    OnStop,
+/// Phase-specific payload of a failed actor lifecycle.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ActorFailure<T: Actor> {
+    /// `on_start` returned an error; the actor was never constructed.
+    OnStart { error: T::Error },
+    /// `on_idle` returned an error and the subsequent `on_stop` cleanup succeeded.
+    OnIdle { actor: T, error: T::Error },
+    /// `on_stop` returned an error during shutdown.
+    OnStop { actor: T, error: T::Error },
+    /// `on_idle` returned an error, and then `on_stop` also failed while cleaning up.
+    OnIdleThenOnStop { actor: T, error: T::Error, stop_error: T::Error },
 }
 
 /// Result type returned when an actor's lifecycle completes.
@@ -28,15 +31,10 @@ pub enum ActorResult<T: Actor> {
     },
     /// Actor failed during one of its lifecycle phases.
     Failed {
-        /// The actor instance (if recoverable), or None if not recoverable.
-        /// This will be `None` specifically when the failure occurred during `on_start`,
-        /// as the actor wasn't fully initialized.
-        actor: Option<T>,
-        /// The error that caused the failure
-        error: T::Error,
-        /// The lifecycle phase during which the failure occurred
-        phase: FailurePhase,
-        /// Whether the actor was killed (`true`) or was attempting to stop gracefully (`false`)
+        /// What failed, where, and what could be recovered.
+        failure: ActorFailure<T>,
+        /// `true` only if the actor was terminated by `kill()`; `false` in every other
+        /// case, including `on_start` and `on_idle` errors
         killed: bool,
     },
 }
@@ -49,11 +47,9 @@ pub enum ActorResult<T: Actor> {
     *   `actor`: The instance of the actor. You can retrieve it if you need to inspect its final state.
     *   `killed`: A boolean indicating if the actor was terminated via a `kill()` signal (`true`) or if it stopped gracefully (e.g., via `stop()` or by naturally ending its run loop) (`false`).
 
-2.  **`ActorResult::Failed { actor: Option<T>, error: T::Error, phase: FailurePhase, killed: bool }`**
-    *   Indicates that the actor encountered an error (`T::Error`) during its operation.
-    *   `actor`: An `Option<T>` containing the actor instance if it was recoverable. This will be `None` if the failure occurred during the `OnStart` phase, as the actor instance wouldn't have been fully created.
-    *   `error`: The specific error of type `T::Error` (defined in your `impl Actor for YourActor`) that caused the failure.
-    *   `phase`: A `FailurePhase` enum (`OnStart`, `OnRun`, `OnStop`) indicating when the error occurred in the actor's lifecycle.
+2.  **`ActorResult::Failed { failure: ActorFailure<T>, killed: bool }`**
+    *   Indicates that a lifecycle hook of the actor returned an error (`T::Error`).
+    *   `failure`: The phase, the error, and the actor instance, which every variant except `OnStart` carries. Its accessors `phase()`, `error()`, `actor()` and `stop_error()` work on every variant; a `match` needs a `_` arm, because the enum is `#[non_exhaustive]`.
     *   `killed`: A boolean indicating if the actor was attempting to stop due to a `kill()` signal when the failure occurred.
 
 ### Utility Methods
@@ -65,8 +61,9 @@ pub enum ActorResult<T: Actor> {
 *   `was_killed()`: Returns `true` if the actor was killed, regardless of completion or failure.
 *   `stopped_normally()`: Returns `true` if `Completed` and not `killed`.
 *   `is_startup_failed()`: Returns `true` if failed during `OnStart`.
-*   `is_runtime_failed()`: Returns `true` if failed during `OnRun`.
-*   `is_stop_failed()`: Returns `true` if failed during `OnStop`.
+*   `is_runtime_failed()`: Returns `true` if failed during `OnIdle` or `OnIdleThenOnStop`.
+*   `is_stop_failed()`: Returns `true` if failed during `OnStop` or `OnIdleThenOnStop`.
+*   `phase()`: Returns `Option<FailurePhase>`, whose variants are named after those of `ActorFailure`.
 *   `actor()`: Returns `Option<&T>` to the actor instance if available.
 *   `into_actor()`: Consumes self and returns `Option<T>`.
 *   `error()`: Returns `Option<&T::Error>` if failed.
@@ -77,46 +74,45 @@ pub enum ActorResult<T: Actor> {
 ### Example Usage
 
 ```rust
-use rsactor::{spawn, Actor, ActorRef, ActorWeak, ActorResult, FailurePhase, message_handlers};
+use rsactor::{spawn_with_options, Actor, ActorRef, ActorWeak, ActorResult, FailurePhase, SpawnOptions};
 use anyhow::{Result, anyhow};
 
 #[derive(Debug)]
-struct MyErrActor { should_fail_on_start: bool, should_fail_on_run: bool }
+struct MyErrActor;
 
 impl Actor for MyErrActor {
-    type Args = (bool, bool); // (should_fail_on_start, should_fail_on_run)
+    type Args = (bool, bool); // (fail_on_start, fail_on_idle)
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(args: Self::Args, ar: &ActorRef<Self>) -> Result<Self, Self::Error> {
         tracing::info!("MyErrActor (id: {}) on_start called", ar.identity());
-        if args.0 {
+        let (fail_on_start, fail_on_idle) = args;
+        if fail_on_start {
             return Err(anyhow!("Deliberate failure in on_start"));
         }
-        Ok(MyErrActor { should_fail_on_start: args.0, should_fail_on_run: args.1 })
-    }
-
-    async fn on_run(&mut self, ar: &ActorWeak<Self>) -> Result<bool, Self::Error> {
-        tracing::info!("MyErrActor (id: {}) on_run called", ar.identity());
-        if self.should_fail_on_run {
-            return Err(anyhow!("Deliberate failure in on_run"));
+        if fail_on_idle {
+            // One event, which `on_idle` answers with an error.
+            ar.subscribe_idle(futures::stream::once(async {}))?;
         }
-        Ok(true) // Return true to indicate run loop should stop
+        Ok(MyErrActor)
+    }
+
+    async fn on_idle(&mut self, _event: (), ar: &ActorWeak<Self>) -> Result<(), Self::Error> {
+        tracing::info!("MyErrActor (id: {}) on_idle called", ar.identity());
+        Err(anyhow!("Deliberate failure in on_idle"))
     }
 }
 
-// Message type
-struct Ping;
-
-#[message_handlers]
-impl MyErrActor {
-    #[handler]
-    async fn handle_ping(&mut self, _msg: Ping, _: &ActorRef<Self>) {}
-}
-
-
-async fn check_actor_termination(fail_on_start: bool, fail_on_run: bool) {
-    let (actor_ref, join_handle) = spawn::<MyErrActor>((fail_on_start, fail_on_run));
+async fn check_actor_termination(fail_on_start: bool, fail_on_idle: bool) {
+    let (actor_ref, join_handle) = spawn_with_options::<MyErrActor>(
+        (fail_on_start, fail_on_idle),
+        SpawnOptions::new().with_idle(),
+    );
     let id = actor_ref.identity();
+    if !fail_on_start && !fail_on_idle {
+        actor_ref.stop().await;
+    }
 
     match join_handle.await {
         Ok(actor_result) => match actor_result {
@@ -126,18 +122,17 @@ async fn check_actor_termination(fail_on_start: bool, fail_on_run: bool) {
                     id, killed, actor
                 );
             }
-            ActorResult::Failed { actor, error, phase, killed } => {
+            ActorResult::Failed { failure, killed } => {
                 tracing::info!(
-                    "Actor (id: {}) FAILED. Phase: {:?}, Killed: {}. Error: {}. State: {:?}",
-                    id, phase, killed, error, actor
+                    "Actor (id: {}) FAILED. Phase: {}, Killed: {}. Error: {}. State: {:?}",
+                    id, failure.phase(), killed, failure.error(), failure.actor()
                 );
                 if fail_on_start {
-                    assert!(matches!(phase, FailurePhase::OnStart));
-                    assert!(actor.is_none());
-                }
-                if fail_on_run && !fail_on_start {
-                     assert!(matches!(phase, FailurePhase::OnRun));
-                     assert!(actor.is_some());
+                    assert_eq!(failure.phase(), FailurePhase::OnStart);
+                    assert!(failure.actor().is_none());
+                } else {
+                    assert_eq!(failure.phase(), FailurePhase::OnIdle);
+                    assert!(failure.actor().is_some());
                 }
             }
         },
@@ -157,7 +152,7 @@ async fn main() {
     check_actor_termination(false, false).await;
     tracing::info!("--- Checking failure in on_start ---");
     check_actor_termination(true, false).await;
-    tracing::info!("--- Checking failure in on_run ---");
+    tracing::info!("--- Checking failure in on_idle ---");
     check_actor_termination(false, true).await;
 }
 ```

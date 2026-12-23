@@ -476,12 +476,12 @@ async fn test_reply_send_window_has_no_false_positive() {
 }
 
 // ============================================================
-// Slow-path detection: blocking_ask from a current_thread
-// runtime handler still panics immediately on a self-cycle
+// Slow-path detection: blocking_ask on its dedicated-thread
+// path still panics immediately on a self-cycle
 // ============================================================
 
 #[derive(Debug)]
-struct SlowPathActor;
+struct SlowPathActor(Option<std::time::Duration>);
 
 #[derive(Debug)]
 struct PlainPing;
@@ -489,12 +489,12 @@ struct PlainPing;
 struct BlockingSelfAsk;
 
 impl Actor for SlowPathActor {
-    type Args = ();
+    type Args = Option<std::time::Duration>;
     type Error = anyhow::Error;
     type IdleEvent = ();
 
-    async fn on_start(_: (), _: &ActorRef<Self>) -> Result<Self, Self::Error> {
-        Ok(SlowPathActor)
+    async fn on_start(timeout: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(SlowPathActor(timeout))
     }
 }
 
@@ -510,35 +510,94 @@ impl Message<BlockingSelfAsk> for SlowPathActor {
     type Reply = u32;
 
     async fn handle(&mut self, _: BlockingSelfAsk, actor_ref: &ActorRef<Self>) -> u32 {
-        // On a current_thread runtime the blocking_* call takes the
-        // dedicated-thread slow path. Regression: the CURRENT_ACTOR
-        // task-local did not propagate to that thread, so this self-cycle
-        // silently hung until the timeout instead of panicking.
-        actor_ref
-            .blocking_ask(PlainPing, Some(std::time::Duration::from_secs(5)))
-            .unwrap_or(0)
+        // With a current_thread runtime entered the blocking_* call takes the
+        // slow path, and block_in_place lets it block there. Regression: with a
+        // timeout the CURRENT_ACTOR task-local did not propagate to the
+        // dedicated thread, and without one the call registered no edge, so
+        // this self-cycle hung instead of panicking.
+        tokio::task::block_in_place(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _context = runtime.enter();
+            actor_ref.blocking_ask(PlainPing, self.0).unwrap_or(0)
+        })
     }
 }
 
-#[tokio::test]
-async fn test_blocking_slow_path_self_cycle_panics_immediately() {
-    let (actor_ref, handle) = spawn::<SlowPathActor>(());
+#[test]
+fn test_blocking_slow_path_self_cycle_panics_immediately() {
+    use std::time::Duration;
 
-    let start = std::time::Instant::now();
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        actor_ref.ask(BlockingSelfAsk),
-    )
-    .await;
+    for timeout in [Some(Duration::from_secs(30)), None] {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let outcome = runtime.block_on(async {
+            let (actor_ref, handle) = spawn::<SlowPathActor>(timeout);
+            actor_ref.tell(BlockingSelfAsk).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), handle).await
+        });
+        // Before the assertions: dropping the runtime waits for a blocked call.
+        runtime.shutdown_background();
 
-    let res = handle.await;
+        let panic = outcome
+            .unwrap_or_else(|_| panic!("{timeout:?}: the call blocks instead of panicking"))
+            .expect_err("the self ask cycle must panic")
+            .into_panic();
+        let text = panic.downcast_ref::<String>().expect("a formatted panic");
+        assert!(
+            text.starts_with("Deadlock detected: blocking_ask cycle"),
+            "{timeout:?}: {text}"
+        );
+    }
+}
+
+// ============================================================
+// A hook written as a plain `fn` runs code before it returns its
+// future; that code is part of the actor as well
+// ============================================================
+
+struct PlainFnHookActor;
+
+impl Actor for PlainFnHookActor {
+    type Args = ();
+    type Error = anyhow::Error;
+    type IdleEvent = ();
+
+    fn on_start(
+        _: (),
+        actor_ref: &ActorRef<Self>,
+    ) -> impl std::future::Future<Output = Result<Self, Self::Error>> + Send {
+        let _ = actor_ref.blocking_ask(PlainPing, Some(std::time::Duration::from_millis(300)));
+        std::future::ready(Ok(PlainFnHookActor))
+    }
+}
+
+impl Message<PlainPing> for PlainFnHookActor {
+    type Reply = u32;
+
+    async fn handle(&mut self, _: PlainPing, _: &ActorRef<Self>) -> u32 {
+        1
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_self_ask_in_plain_fn_hook_detected() {
+    let (actor_ref, handle) = spawn::<PlainFnHookActor>(());
+    // Undetected, the self-ask times out and the actor starts. Without a
+    // reference it then stops, and the task ends without an error.
+    drop(actor_ref);
+
+    let err = handle
+        .await
+        .err()
+        .expect("a self-ask in on_start must panic via deadlock detection");
+    let payload = err.into_panic();
+    let msg = payload
+        .downcast_ref::<String>()
+        .expect("panic payload should be String");
     assert!(
-        res.is_err() && res.unwrap_err().is_panic(),
-        "self ask cycle through the blocking slow path must panic via deadlock detection"
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(4),
-        "detection must be immediate, not the 5s blocking timeout"
+        msg.contains("Deadlock detected"),
+        "Expected deadlock panic, got: {msg}"
     );
 }
 
@@ -691,4 +750,97 @@ async fn test_timed_self_tell_on_full_mailbox_times_out_without_panic() {
     actor_ref.stop().await;
     let result = handle.await.expect("actor task must not panic");
     assert!(result.is_completed());
+}
+
+// ============================================================
+// A graceful stop closes the priority channel before `on_stop`:
+// an `ask_priority` then fails at once and closes no cycle
+// ============================================================
+
+const PRIORITY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug)]
+struct Status;
+struct Flush(ActorRef<Closing>);
+
+#[derive(Debug)]
+struct ClosingPeer;
+
+/// In `on_stop`, asks its peer, which sends `ask_priority` back, and then sends
+/// `ask_priority` to itself. Keeps the results of the two `ask_priority` calls.
+struct Closing {
+    peer: ActorRef<ClosingPeer>,
+    results: Vec<rsactor::Result<()>>,
+}
+
+impl Actor for ClosingPeer {
+    type Args = ();
+    type Error = anyhow::Error;
+    type IdleEvent = ();
+
+    async fn on_start(_: (), _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(ClosingPeer)
+    }
+}
+
+impl Message<Flush> for ClosingPeer {
+    type Reply = rsactor::Result<()>;
+
+    async fn handle(&mut self, msg: Flush, _: &ActorRef<Self>) -> Self::Reply {
+        msg.0.ask_priority(Status, PRIORITY_LIMIT).await
+    }
+}
+
+impl Actor for Closing {
+    type Args = ActorRef<ClosingPeer>;
+    type Error = anyhow::Error;
+    type IdleEvent = ();
+
+    async fn on_start(peer: Self::Args, _: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(Closing {
+            peer,
+            results: Vec::new(),
+        })
+    }
+
+    async fn on_stop(
+        &mut self,
+        actor_weak: &rsactor::ActorWeak<Self>,
+        _: bool,
+    ) -> Result<(), Self::Error> {
+        let own_ref = actor_weak.upgrade().expect("the test holds a reference");
+        let from_peer = self.peer.ask(Flush(own_ref.clone())).await?;
+        self.results.push(from_peer);
+        let from_itself = own_ref.ask_priority(Status, PRIORITY_LIMIT).await;
+        self.results.push(from_itself);
+        Ok(())
+    }
+}
+
+impl Message<Status> for Closing {
+    type Reply = ();
+
+    async fn handle(&mut self, _: Status, _: &ActorRef<Self>) {}
+}
+
+#[tokio::test]
+async fn test_ask_priority_to_a_gracefully_stopping_actor_fails_without_panic() {
+    let (peer, peer_handle) = spawn::<ClosingPeer>(());
+    let opts = rsactor::SpawnOptions::new().with_priority();
+    let (closing, handle) = rsactor::spawn_with_options::<Closing>(peer, opts);
+
+    closing.stop().await;
+
+    let result = handle.await.expect("the stopping actor must not panic");
+    let actor = result.into_actor().expect("on_stop returns the actor");
+    assert_eq!(actor.results.len(), 2, "on_stop must run to its end");
+    for result in &actor.results {
+        assert!(
+            matches!(result, Err(rsactor::Error::Send { .. })),
+            "the channel is closed, got {result:?}"
+        );
+    }
+
+    drop(actor);
+    peer_handle.await.expect("the peer must not panic");
 }

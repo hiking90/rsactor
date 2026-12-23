@@ -56,12 +56,12 @@ These methods on `ActorRef` are designed for use from any thread, including non-
 
 #### Timeout Behavior
 
-- **`timeout: None`**: Uses Tokio's `blocking_send` directly. Most efficient, but blocks indefinitely if the mailbox is full.
-- **`timeout: Some(duration)`**: Spawns a separate thread with a temporary Tokio runtime. Has additional overhead (~50-200us for thread creation) but guarantees bounded waiting.
+- **`timeout: None`**: Waits on the calling thread. Most efficient, but blocks indefinitely: `blocking_tell` while the mailbox is full, `blocking_ask` until the reply arrives.
+- **`timeout: Some(duration)`**: Bounds the wait. Outside a multi-thread runtime the call spawns a separate thread for it (~50-200us), unless it is a `blocking_tell` that finds room in the mailbox.
 
 #### Thread Safety
 
-These methods are safe to call from within an existing Tokio runtime context because the timeout implementation spawns a separate thread with its own runtime, avoiding the "cannot start a runtime from within a runtime" panic.
+These methods can be called from a `spawn_blocking` task and from any thread of a multi-thread Tokio runtime outside a `LocalSet`. On a thread that drives a `current_thread` runtime they panic whenever they would have to wait. From async code on a multi-thread runtime prefer `tell` and `ask`: a blocking call holds its worker thread.
 
 ### Considerations
 

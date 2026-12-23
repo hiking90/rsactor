@@ -11,11 +11,3 @@
   a silent hang that not even `kill()` could break. The loud panic surfaces the
   bug instead. Call from a [`spawn_blocking`](tokio::task::spawn_blocking)
   thread, or use this method's async counterpart, instead.
-- When a timeout is in play and the caller's own multi-thread runtime was built
-  **without a time driver** (no `enable_time()` / `enable_all()`): the
-  `block_in_place` path awaits the timeout on that runtime, so
-  `tokio::time::timeout` panics because no timer is available. The slow-path
-  temporary runtime always enables timers, so only the caller's own runtime is
-  affected. On the two methods whose `timeout` is optional
-  (`blocking_tell`/`blocking_ask`), passing `None` avoids this condition
-  entirely; the `*_priority` methods always take a deadline.

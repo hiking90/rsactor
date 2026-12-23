@@ -146,19 +146,19 @@ match result {
         // killed: true if stopped via kill(), false if stop()
         println!("Final state: {:?}", actor);
     }
-    ActorResult::Failed { actor, error, phase, killed, .. } => {
-        // actor: Option<A> - may be None if failed in on_start
-        // error: The error that caused failure
-        // secondary_error: Option<E> - the on_stop error when phase is OnIdleThenOnStop
-        // phase: FailurePhase::{OnStart, OnIdle, OnStop, OnIdleThenOnStop}
-        eprintln!("Failed in {}: {}", phase, error);
+    ActorResult::Failed { failure, killed } => {
+        // failure.actor(): Option<&A> - None if failed in on_start
+        // failure.error(): The error that caused failure
+        // failure.stop_error(): Option<&E> - the on_stop error when phase is OnIdleThenOnStop
+        // failure.phase(): FailurePhase::{OnStart, OnIdle, OnStop, OnIdleThenOnStop}
+        eprintln!("Failed in {}: {}", failure.phase(), failure.error());
     }
 }
 
 // Helper methods
 result.stopped_normally();  // true if Completed && !killed
 result.was_killed();        // true if killed flag is set
-result.into_actor();        // Extract actor (panics if Failed without actor)
+result.into_actor();        // Option<A> - None if failed in on_start
 ```
 
 ## Handler Traits (Polymorphism)
@@ -341,9 +341,9 @@ Dead letters are messages that could not be delivered. They are automatically lo
 ```text
 WARN rsactor::dead_letter: Dead letter: message could not be delivered
     actor.id=42
-    actor.type_name="MyActor"
-    message.type_name="PingMessage"
-    dead_letter.reason="actor stopped"
+    actor.type_name="my_crate::MyActor"
+    message.type_name="my_crate::PingMessage"
+    dead_letter.reason=actor stopped
     dead_letter.operation="tell"
 ```
 
@@ -353,7 +353,7 @@ WARN rsactor::dead_letter: Dead letter: message could not be delivered
 |--------|---------------|
 | `ActorStopped` | Message sent to stopped actor |
 | `Timeout` | `tell_with_timeout` or `ask_with_timeout` exceeded |
-| `ReplyDropped` | Handler failed before sending reply |
+| `ReplyDropped` | Handler panicked, or the actor stopped, before an `ask` was answered |
 
 ### Testing Dead Letters
 

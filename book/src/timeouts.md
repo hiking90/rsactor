@@ -28,7 +28,7 @@ where
 ### Usage
 
 ```rust
-use rsactor::{spawn, Actor, ActorRef, Message, impl_message_handler};
+use rsactor::{spawn, Actor, ActorRef, Message};
 use std::time::Duration;
 use anyhow::Result;
 
@@ -38,6 +38,7 @@ struct MathActor;
 impl Actor for MathActor {
     type Args = ();
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(_args: Self::Args, _ar: &ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(MathActor)
@@ -53,8 +54,6 @@ impl Message<MultiplyMsg> for MathActor {
         msg.0 * msg.1
     }
 }
-
-impl_message_handler!(MathActor, [MultiplyMsg]);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -104,7 +103,7 @@ where
 ### Usage
 
 ```rust
-use rsactor::{spawn, Actor, ActorRef, Message, impl_message_handler};
+use rsactor::{spawn, Actor, ActorRef, Message};
 use std::time::Duration;
 use anyhow::Result;
 use log::info;
@@ -115,6 +114,7 @@ struct EventActor;
 impl Actor for EventActor {
     type Args = ();
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(_args: Self::Args, _ar: &ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(EventActor)
@@ -130,8 +130,6 @@ impl Message<EventMessage> for EventActor {
         println!("EVENT: {}", msg.0);
     }
 }
-
-impl_message_handler!(EventActor, [EventMessage]);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -177,6 +175,7 @@ struct TimeoutDemoActor {
 impl Actor for TimeoutDemoActor {
     type Args = String;
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(name: Self::Args, _ar: &ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(Self { name })

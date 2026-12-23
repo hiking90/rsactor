@@ -36,7 +36,8 @@
 //! - **Typed Messages**: Messages are strongly typed, and replies are also typed.
 //! - **Macro for Message Handling**:
 //!   - [`message_handlers`] attribute macro with `#[handler]` method attributes for automatic message handling (recommended)
-//! - **Type Safety Features**: [`ActorRef<T>`] provides compile-time type safety with zero runtime overhead
+//! - **Type Safety Features**: [`ActorRef<T>`] rejects a message without a handler at compile time; at run time
+//!   each message and reply is boxed, and the handler is called through dynamic dispatch
 //! - **Built-in Observability**: logging through the [`tracing`](https://crates.io/crates/tracing)
 //!   crate is always compiled in — lifecycle errors, dead letters and handler
 //!   errors are emitted whether or not any cargo feature is enabled:
@@ -45,11 +46,16 @@
 //!   - The `log` feature enables tracing's own `log` bridge, which forwards
 //!     tracing's records to the [`log`](https://crates.io/crates/log) crate
 //!     until a `tracing` dispatcher is first set in the process
-//!   - Structured, non-redundant logs for easier debugging and monitoring
+//!   - Structured logs for easier debugging and monitoring. One failed send can emit several
+//!     `warn!` events; count failures by the target `rsactor::dead_letter` (an `ask` that timed out
+//!     can be recorded a second time, see [`DeadLetterReason::DiscardedAtShutdown`])
 //! - **Dead Letter Tracking**: Automatic logging of undelivered messages via [`DeadLetterReason`]:
 //!   - All failed message deliveries are logged with actor and message type information
+//!     (a send to a priority channel that was not enabled is a configuration error, not a dead letter;
+//!     a send whose future is dropped before admission, e.g. by an outer `timeout` or `select!`,
+//!     leaves no record)
 //!   - Helps identify stopped actors, timeouts, and dropped replies
-//!   - Zero overhead on successful message delivery (hot path optimization)
+//!   - A successful delivery runs no recording code; each send only checks once whether the queue is closed
 //! - **Enhanced Error Debugging**: Rich error information via [`Error::debugging_tips()`](Error::debugging_tips) and [`Error::is_retryable()`](Error::is_retryable):
 //!   - Actionable debugging tips for each error type
 //!   - Retry classification for timeout errors
@@ -72,7 +78,7 @@
 //!
 //! - **Selective Processing**: Only methods marked with `#[handler]` are treated as message handlers.
 //! - **Clean Separation**: Regular methods can coexist with message handlers within the same `impl` block.
-//! - **Automatic Generation**: The macro automatically generates the necessary `Message` trait implementations and handler registrations.
+//! - **Automatic Generation**: The macro automatically generates the necessary `Message` trait implementations.
 //! - **Type Safety**: Message handler signatures are verified at compile time.
 //! - **Reduced Boilerplate**: Eliminates the need to manually implement `Message` traits.
 //!
@@ -232,10 +238,12 @@
 //! diagnostics — no cargo feature gates them:
 //!
 //! - `on_start` / `on_idle` / `on_stop` failures (`error!`)
-//! - Dead letters, i.e. messages that were never delivered or never processed
-//!   (`warn!`, see [`DeadLetterReason`])
-//! - Handler errors surfaced through the default
-//!   [`Message::on_tell_result`] (`error!`)
+//! - Dead letters, i.e. messages that were not delivered or not processed, and
+//!   `ask`s whose reply was not observed: after a timeout the handler may still
+//!   have run (`warn!`, see [`DeadLetterReason`])
+//! - Errors a handler returns for a `tell` (`error!`), through the
+//!   [`Message::on_tell_result`] override that `#[handler]` generates; the
+//!   default method logs nothing
 //!
 //! What differs between applications is who consumes those events.
 //!
@@ -256,7 +264,7 @@
 //! ```
 //!
 //! ```bash
-//! RUST_LOG=debug cargo run --example basic
+//! cargo run --example basic
 //! ```
 //!
 //! ### With a `log` logger (the `log` feature)
@@ -281,7 +289,9 @@
 //!
 //! ```rust,ignore
 //! fn main() {
-//!     env_logger::init();
+//!     // Without `RUST_LOG`, env_logger shows only errors unless told otherwise.
+//!     let env = env_logger::Env::default().default_filter_or("warn");
+//!     env_logger::Builder::from_env(env).init();
 //!     // rsactor's warn!/error! events now arrive as log records.
 //! }
 //! ```
@@ -295,8 +305,8 @@
 //!
 //! The `tracing` **feature** is narrower than the crate of the same name. It
 //! only adds [`#[tracing::instrument]`](macro@tracing::instrument) spans around the
-//! lifecycle and message-dispatch paths, plus the per-message timing those
-//! spans report. Logging works without it.
+//! lifecycle and message-dispatch paths, plus one DEBUG event per handled
+//! message with its processing time. Logging works without it.
 //!
 //! ```toml
 //! [dependencies]
@@ -306,7 +316,7 @@
 //! ```
 //!
 //! ```bash
-//! RUST_LOG=debug cargo run --example basic --features tracing
+//! cargo run --example basic --features tracing
 //! ```
 //!
 //! This crate-level documentation provides an overview of [`rsActor`](crate).
@@ -451,8 +461,8 @@ impl std::fmt::Display for Identity {
 /// The trait has no type parameter for the actor, and neither does
 /// [`MailboxMessage`]. The mailbox channel is therefore one type,
 /// `mpsc::Sender<MailboxMessage>`, for every actor, and the channel code, the
-/// envelope's drop code and the shutdown drain are compiled once instead of
-/// once per actor type. The actor type is recorded in the implementor
+/// envelope's drop code and the shutdown drain are not compiled again for each
+/// actor type. The actor type is recorded in the implementor
 /// ([`Payload`]) and recovered by a downcast in `handle_message`.
 pub(crate) trait PayloadHandler: Send {
     /// Handles the message by calling the appropriate handler and optionally sending a reply.
@@ -546,9 +556,9 @@ pub(crate) fn actor_type_mismatch(item: &'static str) -> ! {
 /// Logs a reply whose caller stopped waiting before the handler finished
 /// (`ask_with_timeout` elapsed, the caller's future was cancelled, a hedged
 /// request lost the race, ...). That is a normal, caller-driven outcome — not an
-/// actor fault — and the caller side already records a dead letter. So this logs
-/// at `debug`, never `error`, to keep routine timeouts/cancellations out of
-/// error-level monitoring.
+/// actor fault. So this logs at `debug`, never `error`, to keep routine
+/// timeouts/cancellations out of error-level monitoring. Only the timeout case
+/// has a caller-side dead letter; a cancelled `ask` leaves just this record.
 #[cold]
 #[inline(never)]
 fn reply_not_delivered(actor: Identity, message_type: &'static str) {
@@ -580,9 +590,9 @@ where
             let result = Message::handle(actor, self.msg, &actor_ref).await;
             if let Some(channel) = reply_channel {
                 // `oneshot::Sender::send` fails only when the receiver has been
-                // dropped. The success arm is deliberately silent: every
-                // delivered reply paying a tracing event would contradict the
-                // hot-path zero-overhead goal and carries no diagnostic value.
+                // dropped. The success arm is deliberately silent: an event for
+                // every delivered reply would add work to every `ask` and
+                // carries no diagnostic value.
                 if channel.send(Box::new(result)).is_err() {
                     reply_not_delivered(actor_ref.identity(), std::any::type_name::<T>());
                 }
@@ -608,6 +618,14 @@ where
 pub(crate) enum MailboxMessage {
     /// A user-defined message to be processed by the actor.
     Envelope {
+        /// Deadlock-detection slot: the callee-side edge-removal token for an
+        /// `ask`, dropped by the runtime right after the reply is sent. Empty
+        /// for `tell` envelopes; a plain `()` when the feature is off.
+        ///
+        /// Must stay the first field: fields drop in this order, and the `Drop` of
+        /// the message can take long. An actor that asks the caller back meanwhile
+        /// would panic on a cycle that no longer exists if the edge were still there.
+        ask_edge: AskEdgeSlot,
         /// The message payload containing the actual message data.
         payload: Box<dyn PayloadHandler>,
         /// Optional channel to send the reply back to the caller (used for `ask` operations).
@@ -616,10 +634,6 @@ pub(crate) enum MailboxMessage {
         /// `&ActorRef<T>` argument is built. Holding it keeps the actor from
         /// terminating by ref-drop while the envelope is queued.
         actor_ref: Arc<ActorRefInner>,
-        /// Deadlock-detection slot: the callee-side edge-removal token for an
-        /// `ask`, dropped by the runtime right after the reply is sent. Empty
-        /// for `tell` envelopes; a plain `()` when the feature is off.
-        ask_edge: AskEdgeSlot,
     },
     /// A signal for the actor to stop gracefully after processing existing messages in its mailbox.
     ///
@@ -775,9 +789,9 @@ pub struct SpawnOptions {
     /// [`IdleSubscribeError`](crate::IdleSubscribeError) carrying
     /// [`Error::IdleChannelNotEnabled`]. Toggled via [`SpawnOptions::with_idle`].
     ///
-    /// Disabling it by default removes one always-active branch from the actor's runtime
-    /// `select!` loop, which the majority of actors (those that never use `on_idle`) would
-    /// otherwise pay on every message.
+    /// Disabling it by default spares the majority of actors (those that never use
+    /// `on_idle`) a channel that the runtime's `select!` loop would otherwise poll on
+    /// every message.
     pub(crate) idle_enabled: bool,
     /// Capacity of the idle-subscribe channel when it is enabled. Defaults to
     /// [`IDLE_SUBSCRIBE_CHANNEL_CAPACITY`]. Set via
@@ -853,9 +867,9 @@ impl SpawnOptions {
     /// is created: `subscribe_idle` fails with an [`IdleSubscribeError`] carrying
     /// [`Error::IdleChannelNotEnabled`] and `on_idle` is never called.
     ///
-    /// Idle support is off by default because it costs an always-active branch in the
-    /// runtime's `select!` loop — a per-message overhead that only actors using `on_idle`
-    /// should pay. Enable it when (and only when) the actor subscribes idle streams.
+    /// Idle support is off by default because it costs a channel that the runtime's
+    /// `select!` loop polls on every message — an overhead that only actors using
+    /// `on_idle` should pay. Enable it when (and only when) the actor subscribes idle streams.
     pub fn with_idle(mut self) -> Self {
         self.idle_enabled = true;
         self
@@ -1116,3 +1130,38 @@ pub fn spawn_with_options<T: Actor>(
 /// anything here.
 #[cfg(doctest)]
 struct HandlerReceiverDoctests;
+
+/// Compile-time checks that `#[message_handlers]` rejects a second `#[handler]`
+/// on a method. With one attribute the method compiles:
+///
+/// ```
+/// use rsactor::{message_handlers, Actor, ActorRef};
+/// #[derive(Actor)]
+/// struct A(u32);
+/// struct M;
+/// #[message_handlers]
+/// impl A {
+///     #[handler(no_log)]
+///     async fn h(&mut self, _: M, _: &ActorRef<Self>) -> Result<u32, u32> { Ok(self.0) }
+/// }
+/// # fn main() {}
+/// ```
+///
+/// Rejected with "duplicate `#[handler]` attribute". Before the check only the
+/// first attribute was read, so this compiled and ignored the `no_log`.
+///
+/// ```compile_fail
+/// use rsactor::{message_handlers, Actor, ActorRef};
+/// #[derive(Actor)]
+/// struct A(u32);
+/// struct M;
+/// #[message_handlers]
+/// impl A {
+///     #[handler]
+///     #[handler(no_log)]
+///     async fn h(&mut self, _: M, _: &ActorRef<Self>) -> Result<u32, u32> { Ok(self.0) }
+/// }
+/// # fn main() {}
+/// ```
+#[cfg(doctest)]
+struct DuplicateHandlerDoctests;

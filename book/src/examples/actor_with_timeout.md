@@ -35,6 +35,7 @@ struct TimeoutDemoActor {
 impl Actor for TimeoutDemoActor {
     type Args = String;
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         info!("{} actor (id: {}) started", args, actor_ref.identity());
@@ -98,9 +99,6 @@ impl Message<ConfigurableQuery> for TimeoutDemoActor {
         format!("Response after {}ms to: {}", msg.delay_ms, msg.question)
     }
 }
-
-// Wire up message handlers
-impl_message_handler!(TimeoutDemoActor, [FastQuery, SlowQuery, ConfigurableQuery]);
 ```
 
 ## Timeout Scenarios

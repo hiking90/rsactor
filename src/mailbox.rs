@@ -34,12 +34,13 @@
 //! push, so no send path can leave out the look.
 
 use crate::{ErasedIdleStream, Identity, MailboxMessage, Operation};
+use futures::FutureExt;
 use std::fmt;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{fence, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::{SendError, TryRecvError, TrySendError};
+use tokio::sync::mpsc::error::{SendError, TrySendError};
 use tracing::debug;
 
 /// Creates the queues of one actor. `priority` and `idle_subscribe` give the
@@ -73,7 +74,7 @@ pub(crate) struct Mailbox {
     /// `None` when the actor was spawned without `SpawnOptions::with_priority()`.
     priority: Option<mpsc::Sender<MailboxMessage>>,
     /// Registers new idle-event streams with the actor's runtime, which merges
-    /// them into its `SelectAll` to drive [`Actor::on_idle`](crate::Actor::on_idle).
+    /// them into one to drive [`Actor::on_idle`](crate::Actor::on_idle).
     /// `None` when the actor was spawned without `SpawnOptions::with_idle()`.
     idle_subscribe: Option<mpsc::Sender<ErasedIdleStream>>,
     /// The receivers of an actor that has stopped; `None` while it runs. Locked
@@ -270,20 +271,37 @@ impl MailboxReceivers {
 /// is in the middle of a push it has begun.
 ///
 /// Drops the receiver once the queue is empty and no permit is outstanding: a
-/// closed queue grants no new permits, so nothing can be pushed any more. The
-/// receiver must not stay in [`Mailbox::retired`] then, because the actor's
-/// waker is still registered with it, and that keeps the memory of the finished
-/// task allocated until the last reference to the actor is dropped. A receiver
-/// kept for an outstanding permit loses the waker when that permit is used.
+/// closed queue grants no new permits, so nothing can be pushed any more. Only
+/// `recv` reports that state on every tokio version this crate accepts. Between
+/// tokio 1.43.4 and 1.52.2, several versions let `try_recv` return
+/// `Disconnected` while a permit is still outstanding.
 fn pop_closed<M>(queue: &mut Option<mpsc::Receiver<M>>) -> Option<M> {
-    match queue.as_mut()?.try_recv() {
-        Ok(item) => Some(item),
-        Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => {
+    let receiver = queue.as_mut()?;
+    if let Ok(item) = receiver.try_recv() {
+        return Some(item);
+    }
+    match recv_now(receiver) {
+        Some(Some(item)) => Some(item),
+        Some(None) => {
             *queue = None;
             None
         }
+        None => None,
     }
+}
+
+/// Polls `recv` once: `Some(None)` if the channel is closed and empty and no
+/// permit is outstanding, `None` if `recv` would wait.
+///
+/// A poll that finds no item also replaces the waker registered with the
+/// channel by a no-op one (a push takes the waker out by itself). A stopping
+/// actor needs that for every channel whose sender a reference to it owns: the
+/// waker keeps the memory of the finished task allocated, and before tokio 1.53
+/// dropping the receiver does not release it.
+pub(crate) fn recv_now<M>(receiver: &mut mpsc::Receiver<M>) -> Option<Option<M>> {
+    // Unconstrained, because `recv` waits when the task's coop budget is used
+    // up, whatever the state of the channel.
+    tokio::task::unconstrained(receiver.recv()).now_or_never()
 }
 
 /// An item that was accepted into a queue but will never be processed.
@@ -294,9 +312,9 @@ enum Queued {
 }
 
 impl Queued {
-    /// Drops the item. If it is a message whose loss nobody else reports, first
-    /// records a [`DiscardedAtShutdown`](crate::DeadLetterReason::DiscardedAtShutdown)
-    /// dead letter.
+    /// If the item is a message whose loss nobody else reports, records a
+    /// [`DiscardedAtShutdown`](crate::DeadLetterReason::DiscardedAtShutdown)
+    /// dead letter. The caller drops the item next.
     ///
     /// - `tell`-style envelopes (no reply channel) are silent losses — the
     ///   sender already observed `Ok` — so each gets a record.
@@ -313,7 +331,7 @@ impl Queued {
     ///   in time; receiver: accepted message never processed). A plain
     ///   cancellation leaves only this receiver-side record.
     /// - A stop signal and an idle subscription are not messages; no record.
-    fn discard(self) {
+    fn record_loss(&self) {
         let (message, tell, ask) = match self {
             Queued::Regular(message) => (message, Operation::Tell, Operation::Ask),
             Queued::Priority(message) => (message, Operation::TellPriority, Operation::AskPriority),
@@ -328,7 +346,7 @@ impl Queued {
         else {
             return;
         };
-        let operation = match &reply_channel {
+        let operation = match reply_channel {
             None => tell,
             Some(tx) if tx.is_closed() => ask,
             Some(_) => return,
@@ -346,22 +364,24 @@ impl Queued {
 ///
 /// Discarding runs user code that can panic: the tracing subscriber and the
 /// message's `Drop`. The remaining items are still dropped then, because each
-/// one left behind is leaked, but no longer recorded: a subscriber that panics
-/// once would panic for each of them.
+/// one left behind is leaked. They are also still recorded, unless recording is
+/// what panicked: a subscriber that panics once would panic for each of them.
 fn discard_all(mut pop: impl FnMut() -> Option<Queued>) -> std::thread::Result<()> {
     let mut result = Ok(());
+    let mut recording = true;
     while let Some(item) = pop() {
-        if result.is_ok() {
-            result = catch_unwind(AssertUnwindSafe(|| item.discard()));
-        } else {
-            let _ = catch_unwind(AssertUnwindSafe(|| drop(item)));
+        if recording {
+            let recorded = catch_unwind(AssertUnwindSafe(|| item.record_loss()));
+            recording = recorded.is_ok();
+            result = result.and(recorded);
         }
+        result = result.and(catch_unwind(AssertUnwindSafe(|| drop(item))));
     }
     result
 }
 
 /// Final-shutdown drain: closes every queue, discards what was accepted but
-/// will never be processed (see [`Queued::discard`]), and retires the receivers
+/// will never be processed (see [`discard_all`]), and retires the receivers
 /// into `mailbox` for senders that push later.
 ///
 /// `mailbox` is `None` when no strong reference to the actor is left. Then no
@@ -630,6 +650,25 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 4);
     }
 
+    #[test]
+    fn panic_in_a_message_drop_does_not_stop_the_dead_letter_records() {
+        let _counter = lock_counter_for_test();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (actor, receivers, _terminate_rx) = unspawned();
+        let mailbox = &actor.mailbox;
+        let panicking = Msg::with_on_drop(&drops, || resume_unwind(Box::new("in Drop")));
+        for msg in [panicking, Msg::new(&drops), Msg::new(&drops)] {
+            assert!(mailbox.regular().try_send(tell(&actor, msg)).is_ok());
+        }
+
+        let before = dead_letter_count();
+        let id = actor.id;
+        let result = catch_unwind(AssertUnwindSafe(|| shut_down(id, receivers, Some(mailbox))));
+        assert!(result.is_err(), "the panic must not be swallowed");
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        assert_eq!(dead_letter_count() - before, 3);
+    }
+
     // Dropping a message runs user code, which may take long or use the same
     // actor again.
     #[test]
@@ -690,13 +729,19 @@ mod tests {
         let priority_lane = actor.mailbox.priority().unwrap();
         let permit = priority_lane.sender.try_reserve().unwrap();
         shut_down(actor.id, receivers, Some(&actor.mailbox));
-        assert_eq!(wakers_held(), 1);
-        assert_eq!(task.woken.load(Ordering::SeqCst), 0);
+        let kept = || {
+            let retired = actor.mailbox.lock_retired();
+            let receivers = retired.as_ref().unwrap();
+            (receivers.regular.is_some(), receivers.priority.is_some())
+        };
+        assert_eq!(kept(), (false, true));
+        assert_eq!(wakers_held(), 0);
 
-        permit.send(tell(&actor, Msg::new(&drops)));
-        assert_eq!(task.woken.load(Ordering::SeqCst), 1);
+        let (envelope, _reply_rx) = ask(&actor, Msg::new(&drops));
+        permit.send(envelope);
         priority_lane.after_push();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(wakers_held(), 0);
+        assert_eq!(kept(), (false, false));
+        assert_eq!(task.woken.load(Ordering::SeqCst), 0);
     }
 }

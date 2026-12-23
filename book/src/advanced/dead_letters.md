@@ -17,11 +17,11 @@ Dead letters are messages that could not be delivered to their intended recipien
 Dead letters are always logged as structured `tracing::warn!` events:
 
 ```text
-WARN dead_letter: Dead letter: message could not be delivered
+WARN rsactor::dead_letter: Dead letter: message could not be delivered
   actor.id=42
-  actor.type_name="MyActor"
-  message.type_name="PingMessage"
-  dead_letter.reason="actor stopped"
+  actor.type_name="my_crate::MyActor"
+  message.type_name="my_crate::PingMessage"
+  dead_letter.reason=actor stopped
   dead_letter.operation="tell"
 ```
 
@@ -39,7 +39,7 @@ Dead letter recording has minimal overhead:
 
 | Scenario | Overhead |
 |----------|----------|
-| Successful message delivery (hot path) | **Zero** — no code executes |
+| Successful message delivery (hot path) | No recording code; each send checks once whether the queue is closed |
 | Dead letter, no tracing subscriber | ~5-50 ns |
 | Dead letter, subscriber active | ~1-10 us |
 

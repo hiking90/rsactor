@@ -13,7 +13,7 @@ A1: `rsActor` is a lightweight, Tokio-based actor framework in Rust focused on p
 
 A2: The primary goals are simplicity and efficiency for in-process actor systems. It leverages Tokio for its asynchronous runtime and provides core actor primitives with minimal boilerplate. Key features include:
 *   **Type Safety**: Strong compile-time type safety through `ActorRef<T>`
-*   **Performance**: Zero-cost abstractions with efficient message passing
+*   **Performance**: Message types are checked at compile time; at run time each message and reply is boxed, and the handler is called through dynamic dispatch
 *   **Simplicity**: Clean APIs with optional derive macros for reduced boilerplate
 *   **Observability**: Optional tracing support for production debugging
 
@@ -49,11 +49,11 @@ A4: To define an actor, you can choose between two approaches:
 3.  Implement the `Actor` trait for your state struct. This involves:
     *   Defining an associated type `Args` (the type of arguments your `on_start` method will take).
     *   Defining an associated type `Error` (the error type your actor's lifecycle methods can return).
+    *   Defining an associated type `IdleEvent` (the event type of `on_idle`; `()` if the actor does not use it).
     *   Implementing an `on_start` method which initializes your actor from the arguments.
     *   Implementing `on_idle` and `on_stop` methods, which are optional and have default implementations.
 4.  Define the message types your actor will handle.
-5.  For each message type, implement the `Message<MessageType>` trait for your actor struct.
-6.  Use the `#[message_handlers]` macro to implement message handling, or the deprecated `impl_message_handler!` macro.
+5.  For each message type, implement the `Message<MessageType>` trait for your actor struct, or let the `#[message_handlers]` macro generate the implementation.
 
 **Q5: Is there a simple example of an actor?**
 
@@ -93,7 +93,7 @@ impl SimpleActor {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create and spawn actor
     let actor = SimpleActor { counter: 0 };
-    let (actor_ref, _handle) = spawn(actor);
+    let (actor_ref, _handle) = spawn::<SimpleActor>(actor);
 
     // Send messages
     let new_count = actor_ref.ask(Increment(5)).await?;
@@ -111,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Manual Implementation Approach
 
 ```rust
-use rsactor::{Actor, ActorRef, Message, impl_message_handler, spawn, ActorResult};
+use rsactor::{Actor, ActorRef, Message, spawn, ActorResult};
 use anyhow::Result;
 
 // Define actor struct
@@ -123,6 +123,7 @@ struct SimpleActor {
 impl Actor for SimpleActor {
     type Args = u32; // Starting counter value
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(initial_counter: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(SimpleActor { counter: initial_counter })
@@ -141,9 +142,6 @@ impl Message<Increment> for SimpleActor {
         self.counter
     }
 }
-
-// Use macro to implement MessageHandler trait (deprecated approach)
-impl_message_handler!(SimpleActor, [Increment]);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -317,20 +315,11 @@ impl Message<AddUser> for UserManagerActor {
         Ok(user.id)
     }
 }
-
-// Use macro to implement MessageHandler trait (deprecated approach)
-impl_message_handler!(UserManagerActor, [Ping, AddUser, RemoveUser, GetUser]);
 ```
 
-Then you must also use the `impl_message_handler!` macro to register all the message types your actor can handle:
+Write one such impl for each message type. Nothing has to be registered: the actor can receive every type it implements `Message<T>` for.
 
-```rust
-impl_message_handler!(UserManagerActor, [Ping, AddUser, RemoveUser, GetUser]);
-```
-
-This macro implements the `MessageHandler` trait, which is what allows the actor runtime to dispatch messages to the appropriate handler methods.
-
-**Note:** The `#[message_handlers]` approach is recommended as it automatically generates the `Message<T>` implementations and `MessageHandler` trait implementation, reducing boilerplate and potential errors.
+**Note:** The `#[message_handlers]` approach is recommended as it automatically generates the `Message<T>` implementations, reducing boilerplate and potential errors.
 
 ## Actor Lifecycle
 
@@ -346,7 +335,7 @@ A11: The lifecycle of an actor in `rsActor` follows these stages:
 
 2.  **Running**:
     *   The actor processes messages from its mailbox.
-    *   The `on_idle` handler is called for each event yielded by a `Stream` registered via `ActorRef::subscribe_idle`, but only while the mailbox is empty. Messages always have priority over idle events.
+    *   The `on_idle` handler is called for each event yielded by a `Stream` registered via `ActorRef::subscribe_idle`, but only while the mailbox is empty. Messages have priority over idle events (see Q22 for an exception with older `tokio` versions).
     *   This continues until the actor is stopped or encounters an error.
 
 3.  **Termination**:
@@ -578,6 +567,7 @@ struct MyActor {
 impl Actor for MyActor {
     type Args = Config;
     type Error = MyActorError;
+    type IdleEvent = ();
 
     async fn on_start(args: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         // ...
@@ -739,6 +729,7 @@ A20: Actor references can be shared by passing them during actor creation or via
     impl Actor for CoordinatorActor {
         type Args = Vec<ActorRef<WorkerActor>>;
         type Error = anyhow::Error;
+        type IdleEvent = ();
 
         async fn on_start(workers: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
             Ok(CoordinatorActor {
@@ -781,7 +772,7 @@ A21: Yes, you can define generic actors. Here's an example using both the recomm
 ### Recommended Approach: Using `#[message_handlers]` Macro
 
 ```rust
-use rsactor::{Actor, ActorRef, message_handlers};
+use rsactor::{Actor, ActorRef, message_handlers, spawn};
 use std::fmt::Debug;
 
 // Define a generic actor struct
@@ -794,6 +785,7 @@ struct GenericActor<T: Send + Debug + Clone + 'static> {
 impl<T: Send + Debug + Clone + 'static> Actor for GenericActor<T> {
     type Args = Option<T>; // Initial value for data
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(args: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(GenericActor { data: args })
@@ -847,10 +839,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### Manual Implementation: Using `impl_message_handler!` Macro
+### Manual Implementation: Using `Message<T>` Trait
 
 ```rust
-use rsactor::{Actor, ActorRef, Message, impl_message_handler, spawn, ActorResult};
+use rsactor::{Actor, ActorRef, Message, spawn, ActorResult};
 use anyhow::Result;
 use std::fmt::Debug;
 
@@ -864,6 +856,7 @@ struct GenericActor<T: Send + Debug + Clone + 'static> {
 impl<T: Send + Debug + Clone + 'static> Actor for GenericActor<T> {
     type Args = Option<T>; // Initial value for data
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(args: Self::Args, _actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(GenericActor { data: args })
@@ -910,15 +903,10 @@ impl<T: Send + Debug + Clone + 'static> Message<ClearValue> for GenericActor<T> 
     }
 }
 
-// ---- Unified Macro Usage for Generic Actors ----
-// Use the unified syntax with generic constraints in square brackets
-// This single macro call handles ALL generic instantiations of GenericActor<T>
-impl_message_handler!([T: Send + Debug + Clone + 'static] for GenericActor<T>, [SetValue<T>, GetValue, ClearValue]);
-
 /*
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Usage with String - no additional macro calls needed!
+    // Usage with String
     let (string_actor_ref, _s_handle) = spawn::<GenericActor<String>>(Some("hello".to_string()));
     string_actor_ref.tell(SetValue("world".to_string())).await?;
     let val_s: Option<String> = string_actor_ref.ask(GetValue).await?;
@@ -940,17 +928,11 @@ async fn main() -> Result<()> {
 */
 ```
 
-The `#[message_handlers]` macro automatically handles this for you, or you can use the deprecated `impl_message_handler!` macro which supports two syntax patterns:
-- **Generic actors**: `impl_message_handler!([T: Send + Debug + Clone + 'static] for GenericActor<T>, [SetValue<T>, GetValue, ClearValue]);`
-- **Non-generic actors**: `impl_message_handler!(MyActor, [MessageType1, MessageType2]);`
-
-With the generic syntax, you specify the generic constraints in square brackets, followed by `for` and the generic actor type, then the list of message types. This single macro call generates message handling for all possible instantiations of the generic actor, eliminating the need for separate macro calls for each concrete type.
-
-**Note:** The `#[message_handlers]` macro approach is recommended over `impl_message_handler!` as it provides better ergonomics and reduces boilerplate.
+Each impl covers every instantiation of the generic actor. The `#[message_handlers]` macro generates the same impls and is the recommended approach, because it reduces boilerplate.
 
 **Q22: How can I effectively use the `on_idle` method in my actors?**
 
-A22: The `on_idle` method is an idle handler in the `rsActor` framework. Instead of being polled in a loop, it is driven by `Stream`s you register with `ActorRef::subscribe_idle`. The runtime drives those streams and calls `on_idle` once for each event they yield, but only while the mailbox is empty — messages always have priority over idle events, ensuring the actor stays responsive. The handler returns `Result<(), Error>`; returning `Err(e)` runs `on_stop` and terminates the actor with `ActorFailure::OnIdle` (see Q13).
+A22: The `on_idle` method is an idle handler in the `rsActor` framework. Instead of being polled in a loop, it is driven by `Stream`s you register with `ActorRef::subscribe_idle`. The runtime drives those streams and calls `on_idle` once for each event they yield, but only while the mailbox is empty — messages have priority over idle events, ensuring the actor stays responsive. With `tokio` older than 1.44 there is one exception: each time the actor's task has used up its cooperative budget, up to 256 idle events can run ahead of a `kill()` and of waiting messages. The handler returns `Result<(), Error>`; returning `Err(e)` runs `on_stop` and terminates the actor with `ActorFailure::OnIdle` (see Q13).
 
 To use `on_idle` you must:
 *   Declare the associated type `Actor::IdleEvent`, the type of event the streams yield. Set it to `()` when there is no idle work; `#[derive(Actor)]` fills it in as `()` automatically.
@@ -1169,7 +1151,7 @@ A24: rsActor provides a comprehensive type safety system for actor messaging thr
    - Only allows sending messages that the actor has explicitly implemented handlers for
    - Automatically infers and enforces correct return types based on message handler implementations
    - Compiler errors occur if you attempt to send an unhandled message type
-   - Zero runtime overhead for type checking
+   - At run time one `TypeId` comparison on the actor type remains per message and one on the reply type per `ask`; user code cannot make them fail
    - Example:
      ```rust
      // This will compile only if CounterActor implements Message<IncrementMsg>

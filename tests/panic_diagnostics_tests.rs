@@ -20,7 +20,7 @@
 //!   `serial_lock` for its whole body, not only the counter-reading ones.
 
 use rsactor::{dead_letter_count, spawn, Actor, ActorRef, ActorWeak, Message};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::Notify;
 use tracing::field::{Field, Visit};
@@ -384,6 +384,382 @@ async fn panic_drops_actor_instance_during_unwind() {
         dropped.load(Ordering::SeqCst),
         "the actor struct must be dropped during the unwind; Drop is the cleanup path"
     );
+}
+
+/// How a `Leaver` stops.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Exit {
+    Completed,
+    OnStartError,
+    OnStopErrorAfterKill,
+    OnStopErrorAfterStop,
+    OnIdleError,
+}
+
+/// Sets the flag when it is dropped. The actor owns one; so does the error if
+/// `on_start` fails, because there is no actor then.
+#[derive(Debug)]
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Display for DropFlag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "configured failure")
+    }
+}
+
+/// A message, and an idle stream without events, whose `Drop` panics.
+/// `resume_unwind` skips the panic hook, so the test prints nothing.
+struct PanicOnDrop;
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        std::panic::resume_unwind(Box::new("in Drop"));
+    }
+}
+
+impl futures::Stream for PanicOnDrop {
+    type Item = ();
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// With `queue_message`, leaves a `PanicOnDrop` in its mailbox when it stops.
+#[derive(Debug)]
+struct Leaver {
+    exit: Exit,
+    queue_message: bool,
+    _flag: DropFlag,
+}
+
+impl Actor for Leaver {
+    type Args = (Exit, bool, DropFlag);
+    type Error = DropFlag;
+    type IdleEvent = ();
+
+    async fn on_start(args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        let (exit, queue_message, flag) = args;
+        if exit == Exit::OnStartError {
+            actor_ref.tell(PanicOnDrop).await.unwrap();
+            return Err(flag);
+        }
+        Ok(Leaver {
+            exit,
+            queue_message,
+            _flag: flag,
+        })
+    }
+
+    async fn on_idle(&mut self, _: (), _: &ActorWeak<Self>) -> Result<(), Self::Error> {
+        Err(DropFlag(Arc::default()))
+    }
+
+    async fn on_stop(&mut self, actor: &ActorWeak<Self>, _: bool) -> Result<(), Self::Error> {
+        if self.queue_message {
+            let actor_ref = actor.upgrade().expect("the test holds a reference");
+            actor_ref.tell(PanicOnDrop).await.unwrap();
+        }
+        match self.exit {
+            Exit::OnStopErrorAfterKill | Exit::OnStopErrorAfterStop => {
+                Err(DropFlag(Arc::default()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Message<PanicOnDrop> for Leaver {
+    type Reply = ();
+
+    async fn handle(&mut self, _: PanicOnDrop, _: &ActorRef<Self>) {}
+}
+
+/// What the actor leaves behind is dropped after its last hook has returned. A
+/// panic there must not leak the actor, whose `Drop` is the cleanup path.
+#[tokio::test]
+async fn panic_while_dropping_leftovers_still_drops_actor_instance() {
+    let _serial = serial_lock().lock().await;
+
+    for (exit, queue_message) in [
+        (Exit::Completed, true),
+        (Exit::Completed, false),
+        (Exit::OnStartError, true),
+        (Exit::OnStopErrorAfterKill, true),
+        (Exit::OnStopErrorAfterKill, false),
+        (Exit::OnStopErrorAfterStop, true),
+        (Exit::OnStopErrorAfterStop, false),
+        (Exit::OnIdleError, true),
+        (Exit::OnIdleError, false),
+    ] {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let args = (exit, queue_message, DropFlag(dropped.clone()));
+        let opts = rsactor::SpawnOptions::new().with_idle();
+        let (actor_ref, handle) = rsactor::spawn_with_options::<Leaver>(args, opts);
+        if !queue_message {
+            actor_ref.subscribe_idle(PanicOnDrop).unwrap();
+        }
+        match exit {
+            Exit::OnStartError => {}
+            Exit::OnIdleError => actor_ref
+                .subscribe_idle(futures::stream::iter([()]))
+                .unwrap(),
+            Exit::OnStopErrorAfterStop => actor_ref.stop().await,
+            Exit::Completed | Exit::OnStopErrorAfterKill => {
+                // Lets the actor install the stream first; `kill()` comes
+                // before subscriptions.
+                tokio::task::yield_now().await;
+                actor_ref.kill();
+            }
+        }
+
+        let err = handle.await.expect_err("the panic in Drop ends the task");
+        assert!(err.is_panic());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "leaked: exit {exit:?}, queue_message {queue_message}"
+        );
+    }
+}
+
+/// A send to a stopped actor gives the message back to the sending call, which
+/// records the dead letter before it drops the message.
+#[tokio::test]
+async fn panic_while_dropping_an_unsent_message_keeps_its_dead_letter() {
+    use futures::future::{BoxFuture, FutureExt};
+    type Send = fn(&ActorRef<Leaver>) -> BoxFuture<'_, ()>;
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let _serial = serial_lock().lock().await;
+
+    let args = (Exit::Completed, false, DropFlag(Arc::default()));
+    let opts = rsactor::SpawnOptions::new().with_priority();
+    let (actor_ref, handle) = rsactor::spawn_with_options::<Leaver>(args, opts);
+    actor_ref.kill();
+    handle.await.unwrap();
+
+    let sends: [(&str, Send); 8] = [
+        ("tell", |a| a.tell(PanicOnDrop).map(drop).boxed()),
+        ("ask", |a| a.ask(PanicOnDrop).map(drop).boxed()),
+        ("tell_with_timeout", |a| {
+            a.tell_with_timeout(PanicOnDrop, LIMIT).map(drop).boxed()
+        }),
+        ("ask_with_timeout", |a| {
+            a.ask_with_timeout(PanicOnDrop, LIMIT).map(drop).boxed()
+        }),
+        ("tell_priority", |a| {
+            a.tell_priority(PanicOnDrop, LIMIT).map(drop).boxed()
+        }),
+        ("ask_priority", |a| {
+            a.ask_priority(PanicOnDrop, LIMIT).map(drop).boxed()
+        }),
+        ("blocking_tell", |a| {
+            async move { drop(a.blocking_tell(PanicOnDrop, None)) }.boxed()
+        }),
+        ("blocking_tell_priority", |a| {
+            async move { drop(a.blocking_tell_priority(PanicOnDrop, LIMIT)) }.boxed()
+        }),
+    ];
+    for (name, send) in sends {
+        let before = dead_letter_count();
+        let call = std::panic::AssertUnwindSafe(send(&actor_ref)).catch_unwind();
+        assert!(call.await.is_err(), "{name}: the caller gets the panic");
+        assert_eq!(dead_letter_count() - before, 1, "{name}");
+    }
+}
+
+/// How a `Hostile` actor ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ending {
+    AbortedBeforeFirstPoll,
+    OnStartError,
+    Killed,
+    AbortedInHandler,
+    HandlerPanic,
+    StreamPanic,
+    OnStopErrorAfterKill,
+    OnStopErrorAfterStop,
+    OnIdleAndOnStopError,
+}
+
+/// Counts its drop, then panics in it. Used for every value of the user's that
+/// an actor task drops: the `Args`, the actor, its errors, messages and streams.
+#[derive(Debug)]
+struct CountedPanic {
+    drops: Arc<AtomicUsize>,
+    /// As a stream, panics when polled instead of staying pending.
+    panic_on_poll: bool,
+}
+
+impl CountedPanic {
+    fn new(drops: &Arc<AtomicUsize>) -> Self {
+        CountedPanic {
+            drops: drops.clone(),
+            panic_on_poll: false,
+        }
+    }
+}
+
+impl Drop for CountedPanic {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        std::panic::resume_unwind(Box::new("in Drop"));
+    }
+}
+
+impl std::fmt::Display for CountedPanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "configured failure")
+    }
+}
+
+impl futures::Stream for CountedPanic {
+    type Item = ();
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<()>> {
+        if self.panic_on_poll {
+            std::panic::resume_unwind(Box::new("in poll_next"));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+#[derive(Debug)]
+struct Hostile {
+    ending: Ending,
+    value: CountedPanic,
+}
+
+impl Hostile {
+    /// Leaves two messages in the actor's own mailbox.
+    async fn queue_two(actor_ref: &ActorRef<Self>, drops: &Arc<AtomicUsize>) {
+        for _ in 0..2 {
+            actor_ref.tell(CountedPanic::new(drops)).await.unwrap();
+        }
+    }
+}
+
+impl Actor for Hostile {
+    type Args = (Ending, CountedPanic);
+    type Error = CountedPanic;
+    type IdleEvent = ();
+
+    async fn on_start(args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
+        let (ending, value) = args;
+        if ending == Ending::OnStartError {
+            Self::queue_two(actor_ref, &value.drops).await;
+            return Err(value);
+        }
+        Ok(Hostile { ending, value })
+    }
+
+    async fn on_idle(&mut self, _: (), _: &ActorWeak<Self>) -> Result<(), Self::Error> {
+        Err(CountedPanic::new(&self.value.drops))
+    }
+
+    async fn on_stop(&mut self, actor: &ActorWeak<Self>, _: bool) -> Result<(), Self::Error> {
+        let actor_ref = actor.upgrade().expect("the test holds a reference");
+        Self::queue_two(&actor_ref, &self.value.drops).await;
+        match self.ending {
+            Ending::Killed => Ok(()),
+            _ => Err(CountedPanic::new(&self.value.drops)),
+        }
+    }
+}
+
+impl Message<CountedPanic> for Hostile {
+    type Reply = ();
+
+    async fn handle(&mut self, _: CountedPanic, _: &ActorRef<Self>) {}
+}
+
+impl Message<Boom> for Hostile {
+    type Reply = ();
+
+    async fn handle(&mut self, _: Boom, actor_ref: &ActorRef<Self>) {
+        Self::queue_two(actor_ref, &self.value.drops).await;
+        if self.ending == Ending::HandlerPanic {
+            std::panic::resume_unwind(Box::new("in handler"));
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+/// However an actor ends, everything it leaves behind is dropped, and the task
+/// ends with `Err(JoinError)`, even if each of those drops panics.
+///
+/// Most regressions here do not fail this test but abort the test binary: the
+/// second panic escapes a `Drop` during the unwind of the first.
+#[tokio::test]
+async fn every_value_left_behind_is_dropped_when_each_drop_panics() {
+    const STREAMS: usize = 3;
+    const MESSAGES: usize = 2;
+    let _serial = serial_lock().lock().await;
+
+    for (ending, expected) in [
+        // The `Args` and the streams, which are still queued.
+        (Ending::AbortedBeforeFirstPoll, STREAMS + 1),
+        // The error.
+        (Ending::OnStartError, STREAMS + MESSAGES + 1),
+        // The actor.
+        (Ending::Killed, STREAMS + MESSAGES + 1),
+        (Ending::AbortedInHandler, STREAMS + MESSAGES + 1),
+        (Ending::HandlerPanic, STREAMS + MESSAGES + 1),
+        // The actor and a fourth stream.
+        (Ending::StreamPanic, STREAMS + 2),
+        // The actor and the error.
+        (Ending::OnStopErrorAfterKill, STREAMS + MESSAGES + 2),
+        (Ending::OnStopErrorAfterStop, STREAMS + MESSAGES + 2),
+        // The actor and both errors.
+        (Ending::OnIdleAndOnStopError, STREAMS + MESSAGES + 3),
+    ] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let opts = rsactor::SpawnOptions::new().with_idle();
+        let (actor_ref, handle) =
+            rsactor::spawn_with_options::<Hostile>((ending, CountedPanic::new(&drops)), opts);
+        for _ in 0..STREAMS {
+            actor_ref.subscribe_idle(CountedPanic::new(&drops)).unwrap();
+        }
+        if ending != Ending::AbortedBeforeFirstPoll {
+            // Lets the actor install the streams.
+            tokio::task::yield_now().await;
+        }
+        match ending {
+            Ending::OnStartError => {}
+            Ending::AbortedBeforeFirstPoll => handle.abort(),
+            Ending::Killed | Ending::OnStopErrorAfterKill => actor_ref.kill(),
+            Ending::OnStopErrorAfterStop => actor_ref.stop().await,
+            Ending::HandlerPanic => actor_ref.tell(Boom).await.unwrap(),
+            Ending::AbortedInHandler => {
+                actor_ref.tell(Boom).await.unwrap();
+                tokio::task::yield_now().await;
+                handle.abort();
+            }
+            Ending::StreamPanic => {
+                let mut stream = CountedPanic::new(&drops);
+                stream.panic_on_poll = true;
+                actor_ref.subscribe_idle(stream).unwrap();
+            }
+            Ending::OnIdleAndOnStopError => actor_ref
+                .subscribe_idle(futures::stream::iter([()]))
+                .unwrap(),
+        }
+
+        let err = handle.await.expect_err("a panic in Drop ends the task");
+        assert!(err.is_panic(), "{ending:?}: {err:?}");
+        assert_eq!(drops.load(Ordering::SeqCst), expected, "{ending:?}");
+    }
 }
 
 #[tokio::test]

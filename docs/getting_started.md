@@ -171,8 +171,8 @@ async fn main() -> Result<()> {
             println!("Actor completed successfully. Final count: {}, killed: {}",
                      actor.count, killed);
         }
-        rsactor::ActorResult::Failed { error, phase, .. } => {
-            println!("Actor failed during {:?}: {}", phase, error);
+        rsactor::ActorResult::Failed { failure, .. } => {
+            println!("Actor failed during {}: {}", failure.phase(), failure.error());
         }
     }
 

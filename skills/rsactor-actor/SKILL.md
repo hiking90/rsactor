@@ -172,7 +172,7 @@ actor_ref.stop().await;
 let result = join_handle.await?;
 match result {
     rsactor::ActorResult::Completed { actor, killed } => { /* success */ }
-    rsactor::ActorResult::Failed { actor, error, phase, killed, .. } => { /* failure */ }
+    rsactor::ActorResult::Failed { failure, killed } => { /* failure.phase(), failure.error() */ }
 }
 ```
 

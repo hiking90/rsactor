@@ -5,8 +5,9 @@ This example demonstrates rsActor's structured tracing and observability feature
 ## Key Concepts
 
 - **Core logging**: Always available via `tracing::warn!`, `tracing::error!`, etc.
-- **Instrumentation spans** (opt-in): `#[tracing::instrument]` attributes for timing and context
-- **Structured fields**: Actor IDs, message types, processing duration in every span
+- **Instrumentation spans** (opt-in): `#[tracing::instrument]` attributes for context
+- **Structured fields**: Actor IDs and message types in the `tell` and `ask` spans
+- **Processing time** (opt-in, same feature): one `DEBUG` event per handled message
 
 ## Code Walkthrough
 
@@ -42,8 +43,6 @@ actor_ref.stop().await?;
 
 ### Sample output
 
-With `RUST_LOG=debug`:
-
 ```text
 DEBUG actor_lifecycle{actor_id=1 actor_type="TracingDemoActor"}: rsactor: Actor started
 DEBUG actor_ask{actor_id=1 message_type="Ping" reply_type="String"}: rsactor: ask
@@ -56,8 +55,8 @@ DEBUG actor_on_stop{killed=false}: rsactor: on_stop
 
 ```bash
 # With instrumentation spans
-RUST_LOG=debug cargo run --example tracing_demo --features tracing
+cargo run --example tracing_demo --features tracing
 
 # Without instrumentation (core logging only)
-RUST_LOG=debug cargo run --example tracing_demo
+cargo run --example tracing_demo
 ```

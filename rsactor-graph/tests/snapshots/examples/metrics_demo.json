@@ -20,7 +20,7 @@
             "cfg": [],
             "location": {
               "file": "examples/metrics_demo.rs",
-              "line": 34
+              "line": 33
             }
           },
           {
@@ -32,7 +32,7 @@
             "cfg": [],
             "location": {
               "file": "examples/metrics_demo.rs",
-              "line": 45
+              "line": 44
             }
           },
           {
@@ -44,13 +44,13 @@
             "cfg": [],
             "location": {
               "file": "examples/metrics_demo.rs",
-              "line": 39
+              "line": 38
             }
           }
         ],
         "location": {
           "file": "examples/metrics_demo.rs",
-          "line": 20
+          "line": 19
         }
       },
       {
@@ -72,7 +72,7 @@
         "locations": [
           {
             "file": "examples/metrics_demo.rs",
-            "line": 65
+            "line": 64
           }
         ]
       },
@@ -89,7 +89,7 @@
         "locations": [
           {
             "file": "examples/metrics_demo.rs",
-            "line": 80
+            "line": 79
           }
         ]
       },
@@ -106,15 +106,15 @@
         "locations": [
           {
             "file": "examples/metrics_demo.rs",
+            "line": 101
+          },
+          {
+            "file": "examples/metrics_demo.rs",
             "line": 102
           },
           {
             "file": "examples/metrics_demo.rs",
             "line": 103
-          },
-          {
-            "file": "examples/metrics_demo.rs",
-            "line": 104
           }
         ]
       },
@@ -131,7 +131,7 @@
         "locations": [
           {
             "file": "examples/metrics_demo.rs",
-            "line": 129
+            "line": 128
           }
         ]
       }

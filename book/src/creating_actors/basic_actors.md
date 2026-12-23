@@ -13,7 +13,7 @@ Every basic actor requires:
 ### Complete Example
 
 ```rust
-use rsactor::{Actor, ActorRef, Message, impl_message_handler, spawn};
+use rsactor::{Actor, ActorRef, Message, spawn};
 use anyhow::Result;
 
 // 1. Define the actor struct
@@ -27,6 +27,7 @@ struct BankAccount {
 impl Actor for BankAccount {
     type Args = (String, u64); // (account_id, initial_balance)
     type Error = anyhow::Error;
+    type IdleEvent = ();
 
     async fn on_start(args: Self::Args, actor_ref: &ActorRef<Self>) -> Result<Self, Self::Error> {
         let (account_id, initial_balance) = args;
@@ -78,9 +79,6 @@ impl Message<GetBalance> for BankAccount {
     }
 }
 
-// 5. Wire up message handlers
-impl_message_handler!(BankAccount, [Deposit, Withdraw, GetBalance]);
-
 // Usage example
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -102,6 +100,8 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
+```
+
 ### Key Design Patterns
 
 **State Management**: Actors encapsulate state privately, ensuring thread safety without locks.
@@ -113,7 +113,5 @@ async fn main() -> Result<()> {
 **Type Safety**: Leverage Rust's type system to ensure compile-time verification of message handling.
 
 This pattern scales from simple stateful services to complex business logic processors while maintaining the benefits of the actor model.
-}
-```
 
 This covers the creation of a standard actor. The actor runs in its own Tokio task, processes messages sequentially, and manages its state privately.

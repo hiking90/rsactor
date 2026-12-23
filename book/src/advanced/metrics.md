@@ -11,12 +11,11 @@ rsactor = { version = "0.14", features = ["metrics"] }
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `message_count` | `u64` | Total messages processed |
-| `avg_processing_time` | `Duration` | Average message processing time |
-| `max_processing_time` | `Duration` | Maximum processing time observed |
-| `error_count` | `u64` | Total errors during message handling |
+| `message_count` | `u64` | Total regular-mailbox messages processed |
+| `avg_processing_time` | `Duration` | Average regular-mailbox processing time |
+| `max_processing_time` | `Duration` | Maximum regular-mailbox processing time observed |
 | `uptime` | `Duration` | Time since actor was started |
-| `last_activity` | `Option<SystemTime>` | Timestamp of last message processing |
+| `last_activity` | `Option<SystemTime>` | Timestamp of the last completed message (regular or priority) or idle event |
 
 ## Usage
 
@@ -29,7 +28,6 @@ let metrics = actor_ref.metrics();
 println!("Messages: {}", metrics.message_count);
 println!("Avg time: {:?}", metrics.avg_processing_time);
 println!("Max time: {:?}", metrics.max_processing_time);
-println!("Errors: {}", metrics.error_count);
 println!("Uptime: {:?}", metrics.uptime);
 println!("Last activity: {:?}", metrics.last_activity);
 ```
@@ -40,7 +38,6 @@ println!("Last activity: {:?}", metrics.last_activity);
 let count = actor_ref.message_count();
 let avg = actor_ref.avg_processing_time();
 let max = actor_ref.max_processing_time();
-let errors = actor_ref.error_count();
 let uptime = actor_ref.uptime();
 let last = actor_ref.last_activity();
 ```

@@ -7,8 +7,8 @@ rsActor provides several macros to reduce boilerplate code and make actor develo
 ### 1. `#[derive(Actor)]` - Actor Derive Macro
 Automatically implements the `Actor` trait for simple structs that don't require complex initialization logic.
 
-### 2. `impl_message_handler!` - Message Handler Macro
-Generates the necessary boilerplate to wire up message handlers for an actor, supporting both regular and generic actors.
+### 2. `#[message_handlers]` - Message Handlers Macro
+Generates a `Message<T>` implementation for each method marked `#[handler]`, supporting both regular and generic actors.
 
 ## When to Use Macros
 
@@ -18,16 +18,15 @@ Generates the necessary boilerplate to wire up message handlers for an actor, su
 - You want to minimize boilerplate for simple actors
 - Error handling can use `std::convert::Infallible` (never fails)
 
-### Use `impl_message_handler!` when:
+### Use `#[message_handlers]` when:
 - You have multiple message types to handle
-- You want to avoid manual implementation of the `MessageHandler` trait
+- You want to avoid manual implementation of the `Message<T>` trait
 - You're working with generic actors
-- You need consistent message routing logic
 
 ## Basic Usage Example
 
 ```rust
-use rsactor::{Actor, ActorRef, Message, impl_message_handler, spawn};
+use rsactor::{Actor, ActorRef, message_handlers, spawn};
 
 // Simple actor using derive macro - no custom initialization needed
 #[derive(Actor, Debug)]
@@ -41,23 +40,19 @@ struct Deposit(u64);
 struct GetBalance;
 
 // Implement message handlers
-impl Message<Deposit> for UserAccount {
-    type Reply = u64; // Returns new balance
-    async fn handle(&mut self, msg: Deposit, _: &ActorRef<Self>) -> Self::Reply {
+#[message_handlers]
+impl UserAccount {
+    #[handler]
+    async fn deposit(&mut self, msg: Deposit, _: &ActorRef<Self>) -> u64 {
         self.balance += msg.0;
+        self.balance // Returns new balance
+    }
+
+    #[handler]
+    async fn get_balance(&mut self, _: GetBalance, _: &ActorRef<Self>) -> u64 {
         self.balance
     }
 }
-
-impl Message<GetBalance> for UserAccount {
-    type Reply = u64;
-    async fn handle(&mut self, _: GetBalance, _: &ActorRef<Self>) -> Self::Reply {
-        self.balance
-    }
-}
-
-// Wire up message handlers
-impl_message_handler!(UserAccount, [Deposit, GetBalance]);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -66,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         username: "alice".to_string(),
         balance: 100
     };
-    let (actor_ref, _) = spawn(account);
+    let (actor_ref, _) = spawn::<UserAccount>(account);
 
     let new_balance = actor_ref.ask(Deposit(50)).await?;
     println!("New balance: {}", new_balance); // 150
@@ -98,5 +93,5 @@ struct SimpleActor {
 // - on_start simply returns the provided instance
 ```
 
-For detailed information about each macro, see the individual sections:
-- [Unified Macro](macros/unified_macro.md) - Details about the `impl_message_handler!` macro
+For detailed information, see:
+- [Message Handlers Macro](macros/unified_macro.md) - Details about `#[message_handlers]` and `#[derive(Actor)]`

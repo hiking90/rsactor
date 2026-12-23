@@ -317,6 +317,38 @@ async fn kill_is_not_postponed_by_incoming_subscriptions() {
     assert!(result.was_killed());
 }
 
+/// An idle stream that always has an event does not keep the actor from yielding,
+/// so another task on the same thread gets to call `kill()`.
+#[test]
+fn kill_is_not_postponed_by_an_always_ready_idle_stream() {
+    // On its own thread, because the runtime never gets free if this fails.
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(async {
+            let (entered, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            proceed.notify_one();
+            let opts = SpawnOptions::new().with_idle();
+            let (actor_ref, handle) = spawn_with_options::<SlowStopActor>((entered, proceed), opts);
+            actor_ref
+                .subscribe_idle(futures::stream::repeat(()))
+                .unwrap();
+            // The actor runs until it yields.
+            tokio::task::yield_now().await;
+            actor_ref.kill();
+            handle.await.unwrap()
+        });
+        let _ = done.send(result.was_killed());
+    });
+
+    let was_killed = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the actor kept the thread to itself");
+    assert!(was_killed);
+}
+
 // ---------------------------------------------------------------------------
 // First signal wins: a kill() arriving after a graceful stop began is not
 // observed — the actor completes the graceful stop with killed = false.

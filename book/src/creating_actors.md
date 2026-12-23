@@ -41,10 +41,10 @@ Once you've defined an actor, spawn it using one of these functions:
 
 ```rust
 // Basic spawning
-let (actor_ref, join_handle) = spawn(my_actor_args);
+let (actor_ref, join_handle) = spawn::<MyActor>(my_actor_args);
 
 // Spawning with custom mailbox capacity
-let (actor_ref, join_handle) = spawn_with_mailbox_capacity(my_actor_args, 1000);
+let (actor_ref, join_handle) = spawn_with_mailbox_capacity::<MyActor>(my_actor_args, 1000);
 ```
 
 ## Actor Categories
