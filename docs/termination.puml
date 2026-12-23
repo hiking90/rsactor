@@ -34,18 +34,19 @@ ActorRef_obj -> MailboxChannel: sender.send(MailboxMessage::StopGracefully(actor
 deactivate ActorRef_obj
 
 MailboxChannel -> Lifecycle: tokio::select! receives StopGracefully
+Lifecycle -> Lifecycle: Closes the priority channel, processes what is left in it (with_priority() only)
 Lifecycle -> on_stop_method: Calls actor.on_stop(&actor_weak, killed = false).await
 activate on_stop_method
 on_stop_method --> Lifecycle: Returns Ok(()) or Err(error)
 deactivate on_stop_method
 
+Lifecycle -> Lifecycle: Breaks message loop gracefully
+Lifecycle -> TerminateChannel: terminate_receiver.close()
+Lifecycle -> MailboxChannel: receiver.close(), discards queued messages
 alt on_stop Success
-  Lifecycle -> Lifecycle: Breaks message loop gracefully
-  Lifecycle -> MailboxChannel: receiver.close()
-  Lifecycle -> TerminateChannel: terminate_receiver.close()
   Lifecycle --> JoinHandle_obj: ActorResult::Completed { actor, killed: false }
 else on_stop Failure
-  Lifecycle --> JoinHandle_obj: ActorResult::Failed { phase: OnStop, killed: false, .. }
+  Lifecycle --> JoinHandle_obj: ActorResult::Failed { failure: ActorFailure::OnStop { actor, error }, killed: false }
 end
 deactivate Lifecycle
 
@@ -62,13 +63,13 @@ activate on_stop_method
 on_stop_method --> Lifecycle: Returns Ok(()) or Err(error)
 deactivate on_stop_method
 
+Lifecycle -> Lifecycle: Breaks message loop immediately
+Lifecycle -> TerminateChannel: terminate_receiver.close()
+Lifecycle -> MailboxChannel: receiver.close(), discards queued messages
 alt on_stop Success
-  Lifecycle -> Lifecycle: Breaks message loop immediately
-  Lifecycle -> MailboxChannel: receiver.close()
-  Lifecycle -> TerminateChannel: terminate_receiver.close()
   Lifecycle --> JoinHandle_obj: ActorResult::Completed { actor, killed: true }
 else on_stop Failure
-  Lifecycle --> JoinHandle_obj: ActorResult::Failed { phase: OnStop, killed: true, .. }
+  Lifecycle --> JoinHandle_obj: ActorResult::Failed { failure: ActorFailure::OnStop { actor, error }, killed: true }
 end
 deactivate Lifecycle
 
@@ -84,24 +85,27 @@ activate on_idle_method
 on_idle_method --> Lifecycle: Returns Err(error)
 deactivate on_idle_method
 
-Lifecycle -> on_stop_method: Calls on_stop(&actor_weak, killed) for cleanup
+Lifecycle -> on_stop_method: Calls actor.on_stop(&actor_weak, killed = false).await for cleanup
 activate on_stop_method
-on_stop_method --> Lifecycle: Returns (result logged if error)
+on_stop_method --> Lifecycle: Returns Ok(()) or Err(stop_error)
 deactivate on_stop_method
 
-Lifecycle --> JoinHandle_obj: ActorResult::Failed { phase: OnIdle, actor: Some(actor), error, killed, .. }
+Lifecycle -> TerminateChannel: terminate_receiver.close()
+Lifecycle -> MailboxChannel: receiver.close(), discards queued messages
+Lifecycle --> JoinHandle_obj: ActorResult::Failed { failure: ActorFailure::OnIdle { actor, error }, killed: false }
+note right of Lifecycle: If on_stop also failed, failure is\nActorFailure::OnIdleThenOnStop { actor, error, stop_error }
 deactivate Lifecycle
 
 == All ActorRef Instances Dropped ==
 note over ActorRef_obj: All strong references dropped
-MailboxChannel -> Lifecycle: receiver.recv() returns None (channel closed)
+TerminateChannel -> Lifecycle: terminate_receiver.recv() returns None (channel closed)
 activate Lifecycle
 Lifecycle -> on_stop_method: Calls actor.on_stop(&actor_weak, killed = false).await
 activate on_stop_method
 on_stop_method --> Lifecycle: Returns Ok(()) or Err(error)
 deactivate on_stop_method
 Lifecycle -> Lifecycle: Natural termination due to no references
-Lifecycle --> JoinHandle_obj: ActorResult::Completed { actor, killed: false }
+Lifecycle --> JoinHandle_obj: Same ActorResult as for stop()
 deactivate Lifecycle
 
 @enduml

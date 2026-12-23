@@ -9,7 +9,7 @@ participant "mpsc::channel (mailbox)" as MailboxChannel
 participant "mpsc::channel (terminate)" as TerminateChannel
 participant "tokio::spawn" as tokio_spawn
 participant "run_actor_lifecycle()" as run_lifecycle
-participant "Actor::on_start(Args)" as on_start_method
+participant "Actor::on_start()" as on_start_method
 participant "Actor::on_idle()" as on_idle_method
 
 User -> UserActor: Defines struct & impl Actor (with Args)
@@ -21,7 +21,7 @@ spawn_func -> spawn_func: Generates unique actor ID (atomic)
 spawn_func -> MailboxChannel: Creates (mailbox_tx, mailbox_rx)
 spawn_func -> TerminateChannel: Creates (terminate_tx, terminate_rx) with buffer=1
 spawn_func -> ActorRef_type: Creates ActorRef<T> (with id, mailbox_tx, terminate_tx)
-spawn_func -> tokio_spawn: Spawns run_actor_lifecycle(args, actor_ref, mailbox_rx, terminate_rx)
+spawn_func -> tokio_spawn: Spawns run_actor_lifecycle(args, actor_ref, chans), chans = mailbox_rx + terminate_rx
 activate tokio_spawn
 spawn_func --> User: Returns (ActorRef<T>, JoinHandle<ActorResult<T>>)
 deactivate spawn_func
@@ -39,8 +39,10 @@ alt on_start Success
   note right of run_lifecycle
     Main loop handles (biased priority):
     1. Termination signals (highest)
-    2. Mailbox messages
-    3. on_idle() handler (idle events from subscribed streams, when queue empty; opt-in via with_idle())
+    2. Priority messages (opt-in via with_priority())
+    3. New idle subscriptions (opt-in via with_idle())
+    4. Mailbox messages
+    5. on_idle() handler (idle events from subscribed streams, when queue empty; opt-in via with_idle())
   end note
 
   run_lifecycle -> on_idle_method: Calls actor.on_idle(event, &actor_weak).await (when idle)
@@ -50,12 +52,12 @@ alt on_start Success
 
   note right of run_lifecycle
     Ok(()): handled; keep processing
-    Err: terminate with ActorResult::Failed
+    Err: call on_stop, then terminate with ActorResult::Failed
   end note
 
-  run_lifecycle --> tokio_spawn: Eventually completes with ActorResult::Completed
+  run_lifecycle --> tokio_spawn: Eventually returns ActorResult::Completed or ActorResult::Failed
 else on_start Failure
-  run_lifecycle --> tokio_spawn: Returns ActorResult::Failed { phase: OnStart, .. }
+  run_lifecycle --> tokio_spawn: Returns ActorResult::Failed { failure: ActorFailure::OnStart { error }, killed: false }
 end
 
 deactivate run_lifecycle

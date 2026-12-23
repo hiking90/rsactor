@@ -18,13 +18,14 @@
 //! - `capacity = 1` admission serialization between concurrent senders.
 
 use rsactor::{
-    dead_letter_count, message_handlers, spawn, spawn_with_options, Actor, ActorRef, ActorWeak,
-    Error, SpawnOptions,
+    dead_letter_count, message_handlers, spawn, spawn_with_options, Actor, ActorRef, ActorResult,
+    ActorWeak, Error, SpawnOptions,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
 
 // The dead-letter counter is process-global. Any test that *reads* it
 // (`before`/`after` deltas) must not run concurrently with any test that
@@ -170,7 +171,7 @@ async fn default_spawn_has_no_priority_channel() {
 async fn tell_priority_on_disabled_actor_returns_not_enabled_error() {
     let _serial = dead_letter_serial_lock().lock().await;
 
-    let (actor_ref, _handle) = spawn::<CounterActor>(());
+    let (actor_ref, handle) = spawn::<CounterActor>(());
     let before = dead_letter_count();
 
     let err = actor_ref
@@ -191,13 +192,14 @@ async fn tell_priority_on_disabled_actor_returns_not_enabled_error() {
     );
 
     actor_ref.stop().await;
+    handle.await.unwrap();
 }
 
 #[tokio::test]
 async fn ask_priority_on_disabled_actor_returns_not_enabled_error() {
     let _serial = dead_letter_serial_lock().lock().await;
 
-    let (actor_ref, _handle) = spawn::<CounterActor>(());
+    let (actor_ref, handle) = spawn::<CounterActor>(());
     let before = dead_letter_count();
 
     let err = actor_ref
@@ -209,6 +211,7 @@ async fn ask_priority_on_disabled_actor_returns_not_enabled_error() {
     assert_eq!(dead_letter_count(), before);
 
     actor_ref.stop().await;
+    handle.await.unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -703,26 +706,63 @@ async fn blocking_ask_priority_returns_reply() {
     actor_ref.stop().await;
 }
 
-// Verify that the blocking priority variants can be called directly from an
-// async context on a multi-thread runtime. The block_in_place fast path
-// reuses the current runtime instead of spawning a separate thread and
-// runtime.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blocking_tell_priority_from_async_multi_thread_context() {
+/// Timeout of a blocking send that has to wait for the priority slot. The test
+/// frees the slot, so it elapses only if the send is broken.
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Spawns a `BlockingActor` that is parked in a handler, with one `PingPriority`
+/// in its priority slot. Until the returned `Notify` is notified, the actor
+/// cannot empty the slot.
+async fn spawn_parked_with_full_priority_slot() -> (
+    ActorRef<BlockingActor>,
+    JoinHandle<ActorResult<BlockingActor>>,
+    Arc<Notify>,
+) {
+    let started = Arc::new(AtomicU32::new(0));
+    let release = Arc::new(Notify::new());
     let opts = SpawnOptions::new().with_priority();
-    let (actor_ref, _handle) = spawn_with_options::<CounterActor>((), opts);
+    let (actor_ref, handle) =
+        spawn_with_options::<BlockingActor>((started.clone(), release.clone()), opts);
 
-    // Direct call from async context: would panic without the fast path
-    // if it went through the new-thread+new-runtime fallback in a way
-    // that tried to nest a runtime. The fast path makes it safe.
+    actor_ref.tell(BlockMe).await.unwrap();
+    while started.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
     actor_ref
-        .blocking_tell_priority(PriorityMsg, DEFAULT_TIMEOUT)
-        .expect("blocking_tell_priority from async ctx should succeed");
+        .tell_priority(PingPriority, ADMISSION_TIMEOUT)
+        .await
+        .unwrap();
 
-    let (_normal, priority) = actor_ref.ask(GetCounts).await.unwrap();
-    assert_eq!(priority, 1);
+    (actor_ref, handle, release)
+}
+
+// Verify that the blocking priority variants can be called directly from an
+// async context on a multi-thread runtime. When they have to wait, the calling
+// thread does so inside block_in_place instead of spawning a separate thread
+// and runtime.
+
+// blocking_tell_priority waits only when the priority slot is full. The runtime
+// has a single worker so that the call is certain to find it full: the worker
+// is running the calling task, so the task that releases the actor cannot start
+// before the call hands the worker over in block_in_place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn blocking_tell_priority_from_async_multi_thread_context() {
+    let (actor_ref, handle, release) = spawn_parked_with_full_priority_slot().await;
+
+    let sender = actor_ref.clone();
+    tokio::spawn(async move {
+        tokio::spawn(async move { release.notify_one() });
+        sender.blocking_tell_priority(PingPriority, ADMISSION_TIMEOUT)
+    })
+    .await
+    .expect("blocking_tell_priority from async ctx should not panic")
+    .expect("blocking_tell_priority from async ctx should succeed");
+
+    let processed = actor_ref.ask(GetPriorityCount).await.unwrap();
+    assert_eq!(processed, 2, "the message filling the slot and this one");
 
     actor_ref.stop().await;
+    handle.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -738,31 +778,53 @@ async fn blocking_ask_priority_from_async_multi_thread_context() {
     actor_ref.stop().await;
 }
 
-// On a current_thread runtime, blocking_*_priority cannot take the
-// block_in_place fast path and must fall back to spawning a dedicated
-// thread with a temporary runtime. These tests pin that behaviour.
-// Invoking from `tokio::task::spawn_blocking` lets the runtime's sole thread
-// yield and drive the actor while the blocking thread waits — calling
-// directly from async ctx (or via `std::thread::spawn(...).join()`) on a
-// current_thread runtime would deadlock the actor.
+// On a current_thread runtime, blocking_*_priority cannot wait with
+// block_in_place and must fall back to spawning a dedicated thread with a
+// temporary runtime. These tests pin that behaviour. blocking_ask_priority
+// always waits, blocking_tell_priority only when the priority slot is full.
+//
+// Invoking from `tokio::task::spawn_blocking` leaves the runtime's sole thread
+// free to drive the actor while the blocking thread waits. Other ways to call
+// from async ctx on a current_thread runtime:
+// - Directly: a call that has to wait panics ("Cannot block the current thread
+//   from within a runtime"). blocking_tell_priority returns Ok while the slot
+//   is empty.
+// - Via `std::thread::spawn(...).join()`: the join parks the thread that drives
+//   the actor, so a call that has to wait fails with Error::Timeout.
 
 #[tokio::test(flavor = "current_thread")]
 async fn blocking_tell_priority_on_current_thread_runtime() {
-    let opts = SpawnOptions::new().with_priority();
-    let (actor_ref, _handle) = spawn_with_options::<CounterActor>((), opts);
+    let (actor_ref, handle, release) = spawn_parked_with_full_priority_slot().await;
 
-    let actor_ref_clone = actor_ref.clone();
-    tokio::task::spawn_blocking(move || {
-        actor_ref_clone.blocking_tell_priority(PriorityMsg, DEFAULT_TIMEOUT)
-    })
-    .await
-    .expect("spawn_blocking task should not panic")
-    .expect("blocking_tell_priority on current_thread runtime should succeed");
+    let sender = actor_ref.clone();
+    let call = tokio::task::spawn_blocking(move || {
+        sender.blocking_tell_priority(PingPriority, ADMISSION_TIMEOUT)
+    });
 
-    let (_normal, priority) = actor_ref.ask(GetCounts).await.unwrap();
-    assert_eq!(priority, 1);
+    // The call must find the slot full, but nothing shows when it looks. So the
+    // actor is released at once, and the loop keeps the slot taken until the
+    // call has returned. Each send here queues for the slot in the same poll in
+    // which the previous one filled it, before the actor can run on this
+    // thread, and a slot the actor empties goes to the sender that has queued
+    // longest. The call gets the slot by queueing too, never by finding it free.
+    release.notify_one();
+    let mut sent = 1; // by spawn_parked_with_full_priority_slot
+    while !call.is_finished() {
+        actor_ref
+            .tell_priority(PingPriority, ADMISSION_TIMEOUT)
+            .await
+            .unwrap();
+        sent += 1;
+    }
+    call.await
+        .expect("spawn_blocking task should not panic")
+        .expect("blocking_tell_priority on current_thread runtime should succeed");
+
+    let processed = actor_ref.ask(GetPriorityCount).await.unwrap();
+    assert_eq!(processed, sent + 1, "all sent here and the call's one");
 
     actor_ref.stop().await;
+    handle.await.unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]

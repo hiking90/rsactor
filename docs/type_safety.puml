@@ -6,7 +6,7 @@ participant "ActorRef<CounterActor>" as ActorRef
 participant "Rust Compiler" as Compiler
 participant "CounterActor" as Actor
 participant "Message<IncrementMsg>" as MessageTrait
-participant "#[message_handlers]" as MacroGen
+participant "~#[message_handlers]" as MacroGen
 
 box "Compile Time" #LightGreen
     participant Compiler
@@ -23,17 +23,17 @@ end box
 Developer -> ActorRef: Attempts to send message
 Developer -> ActorRef: actor_ref.ask(IncrementMsg(5))
 
+Compiler -> MacroGen: Expand the impl block of CounterActor
+activate MacroGen
+MacroGen --> Compiler: Generated impl Message<IncrementMsg> for CounterActor
+deactivate MacroGen
+
 ActorRef -> Compiler: Type check: Can CounterActor handle IncrementMsg?
 activate Compiler
-
-Compiler -> MacroGen: Check if Message<IncrementMsg> is implemented for CounterActor
-activate MacroGen
-MacroGen -> MessageTrait: Verify Message<IncrementMsg> trait implementation exists
+Compiler -> MessageTrait: Check if Message<IncrementMsg> is implemented for CounterActor
 activate MessageTrait
-MessageTrait --> MacroGen: Implementation exists with Reply = u32
+MessageTrait --> Compiler: Implementation exists with Reply = u32
 deactivate MessageTrait
-MacroGen --> Compiler: Type compatibility confirmed
-deactivate MacroGen
 
 Compiler -> Compiler: Verify ask() return type matches Message<IncrementMsg>::Reply
 Compiler --> Developer: ✅ Compilation succeeds - types are safe
@@ -45,11 +45,9 @@ Developer -> ActorRef: actor_ref.ask("invalid string message")
 
 ActorRef -> Compiler: Type check: Can CounterActor handle &str?
 activate Compiler
-Compiler -> MacroGen: Check if Message<&str> is implemented for CounterActor
-activate MacroGen
-MacroGen --> Compiler: ❌ No Message<&str> implementation found
-deactivate MacroGen
-Compiler --> Developer: ❌ Compilation error: CounterActor doesn't implement Message<&str>
+Compiler -> Compiler: Check if Message~<&str> is implemented for CounterActor
+Compiler -> Compiler: ❌ No Message~<&str> implementation found
+Compiler --> Developer: ❌ Compilation error: CounterActor doesn't implement Message~<&str>
 deactivate Compiler
 
 == Runtime Type-Safe Execution ==
@@ -64,24 +62,24 @@ MessageTrait --> Actor: Returns u32 (reply type guaranteed by compiler)
 deactivate MessageTrait
 Actor --> ActorRef: Reply with u32
 deactivate Actor
-ActorRef --> Developer: Returns u32 (no runtime type checking needed)
+ActorRef --> Developer: Returns Ok(u32) (boxed reply downcast to u32)
 deactivate ActorRef
 
 note over Developer, MessageTrait
-  Zero Runtime Overhead:
-  - No dynamic type checking
-  - No boxing/unboxing for known types
-  - Direct method dispatch
-  - Compile-time verified type safety
+  Runtime Work of an ask:
+  - Message, handler future and reply are boxed
+  - Handler is called through dynamic dispatch
+  - One TypeId comparison each for actor type and reply type
+  - User code cannot make these comparisons fail
 end note
 
 == Message Handler Generation ==
-Developer -> MacroGen: #[message_handlers] impl CounterActor { ... }
+Developer -> MacroGen: ~#[message_handlers] impl CounterActor { ... }
 activate MacroGen
 
 MacroGen -> MacroGen: Parse #[handler] methods
 MacroGen -> MacroGen: Generate Message<T> trait implementations
-MacroGen -> MacroGen: Generate MessageHandler trait implementation
+MacroGen -> MacroGen: Generate on_tell_result (error logging) for Result replies
 
 note right of MacroGen
   For each #[handler] method:
@@ -100,7 +98,7 @@ note over Developer, MessageTrait
   ✅ Compile-time message type verification
   ✅ Reply type consistency guaranteed
   ✅ No runtime type errors possible
-  ✅ Zero-cost abstractions
+  ✅ No downcasts in user code
   ✅ IDE autocomplete and error detection
   ✅ Refactoring safety
 end note
