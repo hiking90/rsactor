@@ -1,0 +1,15 @@
+[package]
+name = "app"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+facade = { path = "../facade" }
+rsactor = "0.17"
+
+[dev-dependencies]
+mock = { path = "../mock" }
+
+[build-dependencies]
+codegen = { path = "../codegen" }

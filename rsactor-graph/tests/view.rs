@@ -12,16 +12,27 @@ use rsactor_graph::view::focus;
 use rsactor_graph::{scan, CrateSpec, ScanInput};
 
 fn scan_view() -> Output {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/view");
+    scan_fixture("view", &["lib"])
+}
+
+fn scan_fixture(name: &str, kinds: &[&str]) -> Output {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let spec = |kind: &&str| CrateSpec {
+        name: name.to_string(),
+        target: format!("{kind}:{name}"),
+        root: dir.join(match *kind {
+            "lib" => "src/lib.rs",
+            _ => "src/main.rs",
+        }),
+        renames: Default::default(),
+    };
     scan(&ScanInput {
-        name: "view".to_string(),
-        targets: vec![CrateSpec {
-            name: "view".to_string(),
-            target: "lib:view".to_string(),
-            root: dir.join("src/lib.rs"),
-        }],
+        name: name.to_string(),
+        targets: kinds.iter().map(spec).collect(),
         declarations: Vec::new(),
-        base_dir: dir,
+        base_dir: dir.clone(),
     })
 }
 
@@ -155,4 +166,107 @@ fn focus_reports_unknown_and_ambiguous_names() {
     assert!(ambiguous.contains("view::b::Twin"), "{ambiguous}");
     // A longer suffix picks one.
     assert!(focus(scan_view(), "a::Twin", 1).is_ok());
+}
+
+#[test]
+fn focus_accepts_an_id_when_paths_are_equal() {
+    let output = || scan_fixture("libbin", &["lib", "bin"]);
+    let error = focus(output(), "libbin::Shared", 1).unwrap_err();
+    let id = "actor:bin:libbin:libbin::Shared";
+    assert!(error.contains(id), "{error}");
+    let focused = focus(output(), id, 1).expect("focus");
+    let nodes: Vec<&str> = focused.graph.nodes.iter().map(|n| n.id()).collect();
+    assert_eq!(nodes, [id]);
+}
+
+#[test]
+fn focus_stops_when_nothing_is_left_to_walk() {
+    let all = focus(scan_view(), "Hub", usize::MAX).expect("focus");
+    assert!(all.node(&actor("Caller")).is_some());
+}
+
+#[test]
+fn handler_candidates_keep_their_path_under_focus() {
+    let output = focus(scan_fixture("generics", &["lib"]), "Store", 1).expect("focus");
+    let dot = to_dot_with(&output, &DotOptions::default());
+    assert!(dot.contains("candidates: generics::UserIndex"), "{dot}");
+    assert!(!dot.contains("candidates: actor:"), "{dot}");
+}
+
+#[test]
+fn a_guessed_message_is_marked_behind_an_unknown_receiver() {
+    let dot = to_dot_with(&scan_fixture("bodies", &["lib"]), &DotOptions::default());
+    assert!(dot.contains("tell Work (assumed)"), "{dot}");
+}
+
+fn scan_declarations() -> Output {
+    scan_fixture("declarations", &["lib"])
+}
+
+#[test]
+fn a_full_path_is_not_ambiguous() {
+    // `declarations::declarations::Router` ends with this path too.
+    let output = focus(scan_declarations(), "declarations::Router", 0).expect("focus");
+    let nodes: Vec<&str> = output.graph.nodes.iter().map(|n| n.id()).collect();
+    assert_eq!(nodes, ["actor:lib:declarations:declarations::Router"]);
+    assert!(focus(scan_declarations(), "Router", 0).is_err());
+}
+
+#[test]
+fn focus_accepts_an_actor_whose_declaration_is_not_seen() {
+    let output = scan_fixture("unseen", &["lib"]);
+    let output = focus(output, "proto::Watcher", 1).expect("focus");
+    let nodes: BTreeSet<&str> = output.graph.nodes.iter().map(|n| n.id()).collect();
+    let expected = [
+        "external_actor:unseen::proto::Watcher",
+        "fn:lib:unseen:unseen::imported_actor::go",
+    ];
+    assert_eq!(nodes, BTreeSet::from(expected));
+    let dot = to_dot_with(&output, &DotOptions::default());
+    assert!(dot.contains("(declaration not scanned)"), "{dot}");
+}
+
+#[test]
+fn focus_walks_through_handlers_to_their_candidates() {
+    let output = focus(scan_declarations(), "Audit", 2).expect("focus");
+    let source = "actor:lib:declarations:declarations::same_name::Source";
+    assert!(output.node(source).is_some(), "{:#?}", output.graph.nodes);
+}
+
+#[test]
+fn messages_with_one_label_stay_apart() {
+    let dot = to_dot_with(&scan_declarations(), &DotOptions::default());
+    let (user, order) = (
+        "declarations::same_name::user::Created",
+        "declarations::same_name::order::Created",
+    );
+    let all = arrows(&dot);
+    let sent = between(
+        &all,
+        "fn:lib:declarations:declarations::same_name::both",
+        "actor:lib:declarations:declarations::same_name::Audit",
+    );
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains(&format!("tell {user}")), "{sent:?}");
+    assert!(sent[0].contains(&format!("tell {order}")), "{sent:?}");
+    // The record of the actor and the handler nodes as well.
+    assert!(dot.contains(&format!("{order}\\l{user}\\l")), "{dot}");
+    assert!(
+        dot.contains(&format!("label=\"TellHandler<{user}>")),
+        "{dot}"
+    );
+    // An arrow with one of them only says which one, too.
+    let single = between(
+        &all,
+        "fn:lib:declarations:declarations::same_name::single::one",
+        "actor:lib:declarations:declarations::same_name::Audit",
+    );
+    assert_eq!(single.len(), 1, "{single:?}");
+    assert!(single[0].contains(&format!("tell {user}")), "{single:?}");
+    // They may also differ in an argument only.
+    for model in ["user::Model", "order::Model"] {
+        let module = "declarations::same_argument";
+        let sent = format!("tell {module}::Saved<{module}::{model}>");
+        assert!(dot.contains(&sent), "{sent}: {dot}");
+    }
 }

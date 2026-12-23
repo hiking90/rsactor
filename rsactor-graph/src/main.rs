@@ -3,9 +3,11 @@
 
 //! `rsactor-graph` command line.
 
+use std::io::{ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use rsactor_graph::model::{Node, Output};
 use rsactor_graph::render::{self, DotOptions, HoldsMode, SvgError};
 use rsactor_graph::workspace::{Selection, Workspace};
 
@@ -16,7 +18,8 @@ Usage: rsactor-graph [OPTIONS]
 
 Options:
   --manifest-path <PATH>  Cargo.toml of the workspace or package
-  --package <NAME>        Workspace member to scan (default: the root package)
+  --package <NAME>        Workspace member to scan (default: the package of
+                          --manifest-path or of the current directory)
   --example <NAME>        Scan one example instead of the lib and bins
   --format <FORMAT>       json, dot or svg [default: dot]
   -o, --output <FILE>     Write to FILE instead of stdout
@@ -26,8 +29,8 @@ Options:
 
 DOT/SVG only (JSON always carries the full model):
   --holds <MODE>          all, uncovered or none [default: uncovered]
-                          uncovered: hide a holds edge where a send or spawn
-                          arrow already joins the same two nodes
+                          uncovered: hide a holds edge if a send or spawn arrow
+                          goes the same way between the two nodes
   --no-group-fns          Draw every function sender separately instead of
                           one node per owning type, trait or module
   -h, --help              Print this help
@@ -107,18 +110,21 @@ fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(Some(args)) => args,
         Ok(None) => {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
+            return match write(&None, USAGE) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
         }
         Err(error) => {
-            eprintln!("error: {error}\n\n{USAGE}");
+            // `eprintln!` panics when nobody reads stderr: `2>&1 | head`.
+            let _ = writeln!(std::io::stderr(), "error: {error}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            let _ = writeln!(std::io::stderr(), "error: {error}");
             ExitCode::FAILURE
         }
     }
@@ -130,9 +136,10 @@ fn run(args: &Args) -> Result<(), String> {
     let output = rsactor_graph::scan(&input);
 
     if args.report {
-        eprint!("{}", render::report_text(&output));
+        // A reader that has seen enough (`2>&1 | head`) does not stop the scan.
+        let _ = std::io::stderr().write_all(render::report_text(&output).as_bytes());
     }
-    if output.actors().next().is_none() && args.selection.example.is_none() {
+    if !has_actors(&output) && args.selection.example.is_none() {
         return Err(no_actors_guidance(&workspace, &args.selection, &input.name));
     }
     let output = match &args.focus {
@@ -156,7 +163,7 @@ fn run(args: &Args) -> Result<(), String> {
                             format!("DOT written to {}", dot_path.display())
                         }
                         None => {
-                            print!("{dot}");
+                            write(&None, &dot)?;
                             "DOT written to stdout".to_string()
                         }
                     };
@@ -173,11 +180,25 @@ fn write(path: &Option<PathBuf>, text: &str) -> Result<(), String> {
     match path {
         Some(path) => std::fs::write(path, text)
             .map_err(|error| format!("cannot write {}: {error}", path.display())),
-        None => {
-            print!("{text}");
-            Ok(())
-        }
+        None => match std::io::stdout().lock().write_all(text.as_bytes()) {
+            // The reader closed the pipe early (`| head`): it has what it wants.
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+            result => result.map_err(|error| format!("cannot write to stdout: {error}")),
+        },
     }
+}
+
+/// Whether the graph shows any actor. One from a crate outside the workspace
+/// counts: an application may only spawn and message actors of a library. So
+/// does a type-erased handler, which is how a library stays independent of the
+/// actors it sends to.
+fn has_actors(output: &Output) -> bool {
+    output.graph.nodes.iter().any(|n| {
+        matches!(
+            n,
+            Node::Actor(_) | Node::ExternalActor(_) | Node::Handlers(_)
+        )
+    })
 }
 
 /// No actor in the lib and bins (always the case for the rsactor repo itself,
@@ -191,7 +212,7 @@ fn no_actors_guidance(workspace: &Workspace, selection: &Selection, name: &str) 
                 ..selection.clone()
             };
             if let Ok(input) = workspace.input(&example_selection) {
-                if rsactor_graph::scan(&input).actors().next().is_some() {
+                if has_actors(&rsactor_graph::scan(&input)) {
                     with_actors.push(example);
                 }
             }

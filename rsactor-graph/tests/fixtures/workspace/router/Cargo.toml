@@ -1,0 +1,12 @@
+[package]
+name = "router"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Cargo reports these as the kind of the target, instead of `lib`.
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+rsactor = "0.17"

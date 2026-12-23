@@ -60,12 +60,12 @@ pub struct Graph {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Node {
     Actor(ActorNode),
-    /// An actor declared in a crate outside the declaration scope. Only
-    /// its path is known.
+    /// An actor whose declaration was not read: it is in a crate outside the
+    /// declaration scope, or a macro declares it. Only its path is known.
     ExternalActor(ExternalActorNode),
     /// A sender that is not an actor: free function, associated function
     /// without `self`, method of a non-actor type, trait default method,
-    /// nested `fn`.
+    /// nested `fn`, or the initializer of a `static` or `const`.
     Fn(FnNode),
     /// `main`.
     External(ExternalNode),
@@ -122,6 +122,9 @@ pub struct ExternalNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct HandlersNode {
+    /// Node id, `handlers:<handler>:<message>`, then `:<reply>` for an
+    /// `AskHandler`. Types of a lib and a bin may have one path, so theirs start
+    /// with the target.
     pub id: String,
     /// `TellHandler` or `AskHandler` (weak variants map to these).
     pub handler: String,
@@ -131,8 +134,14 @@ pub struct HandlersNode {
     /// Reply key and label, for `AskHandler<M, R>`.
     pub reply: Option<String>,
     pub reply_label: Option<String>,
+    /// The weaker judgement of the message and the reply.
+    pub resolution: Resolution,
     /// Ids of the actors in the declaration scope that qualify.
     pub candidates: Vec<String>,
+    /// Those of `candidates` that only may handle it: whether their message and
+    /// reply types are the ones of this node cannot be told (see
+    /// [`crate::types::Ty::compare`]).
+    pub inferred_candidates: Vec<String>,
     /// An `open` or external actor exists, so the real receiver may be
     /// outside `candidates`.
     pub may_be_outside: bool,
@@ -156,14 +165,14 @@ pub struct ActorNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct HandledMessage {
-    /// Comparison key: the full path for a type declared in the scanned
-    /// crates, the whole normalised type otherwise (see [`crate::types::Ty::key`]).
+    /// The type with full paths, generic arguments included (see
+    /// [`crate::types::Ty::full_key`]).
     pub key: String,
     /// Short form for display.
     pub label: String,
     /// Reply type label; `None` for `()`.
     pub reply: Option<String>,
-    /// Reply type key, compared against `AskHandler<M, R>`.
+    /// The reply type, written like `key`.
     pub reply_key: Option<String>,
     pub resolution: Resolution,
     /// `cfg` predicates copied from the handler, not evaluated.
@@ -182,11 +191,14 @@ pub struct Edge {
     pub from: String,
     pub to: String,
     /// Message key; `None` for holds and spawn edges and for a
-    /// message that could not be determined.
+    /// message that could not be determined. It has the generic arguments the
+    /// sent expression shows, which may be fewer than the handler's key has.
     pub message: Option<String>,
     /// Short form of the message for display.
     pub message_label: Option<String>,
-    /// Reply type label, from the receiver's handler.
+    /// Reply type label, from the receiver's handler. `None` for `()`, and if
+    /// it depends on something the send does not show: which of several
+    /// handlers it reaches, or the actor's generic arguments.
     pub reply: Option<String>,
     pub receiver_resolution: Resolution,
     pub message_resolution: Resolution,
@@ -224,7 +236,8 @@ impl Resolution {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Location {
-    /// Path relative to the scan's base directory, `/`-separated.
+    /// Path relative to the scan's base directory, `/`-separated; the path as
+    /// is for a file outside that directory.
     pub file: String,
     pub line: usize,
 }
@@ -235,26 +248,18 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn push(&mut self, category: Category, location: Option<Location>, detail: String) {
-        self.entries.push(ReportEntry {
-            category,
-            location,
-            sender: None,
-            detail,
-        });
-    }
-
-    pub fn push_from(
+    /// `sender` is `None` for [`Category::Declaration`], which is about no call.
+    pub fn push(
         &mut self,
         category: Category,
         location: Location,
-        sender: &str,
+        sender: Option<&str>,
         detail: String,
     ) {
         self.entries.push(ReportEntry {
             category,
-            location: Some(location),
-            sender: Some(sender.to_string()),
+            location,
+            sender: sender.map(str::to_string),
             detail,
         });
     }
@@ -263,17 +268,20 @@ impl Report {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct ReportEntry {
     pub category: Category,
-    pub location: Option<Location>,
+    pub location: Location,
     pub sender: Option<String>,
     pub detail: String,
 }
 
-/// Report categories.
+/// Report categories, spelled in JSON as [`Category::as_str`] spells them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum Category {
     /// A declaration the scanner could not read: unparsable file, missing
-    /// module file, handler with the wrong arity, unresolvable `impl` target.
+    /// module file, handler with the wrong arity, unresolvable `impl` target,
+    /// module or actor written in macro arguments, actor or handler that may be
+    /// another framework's, field whose type may hide a reference to an actor
+    /// that cannot be determined.
     Declaration,
     UnresolvedEdge,
     Unclassified,

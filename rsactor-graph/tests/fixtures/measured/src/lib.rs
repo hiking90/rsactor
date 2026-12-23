@@ -112,6 +112,11 @@ impl Holder {
             None => return,
         };
         t.tell(msgs::Ping).await.ok();
+        let t = match self.target.clone() {
+            Some(t) => t,
+            None => bail!("no target"),
+        };
+        t.tell(msgs::Ping).await.ok();
         let report = if flag {
             Report::success()
         } else {

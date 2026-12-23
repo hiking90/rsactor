@@ -24,7 +24,7 @@
             }
           },
           {
-            "key": "unified_macro_demo::SetValue",
+            "key": "unified_macro_demo::SetValue<T>",
             "label": "SetValue<T>",
             "reply": null,
             "reply_key": null,
@@ -172,7 +172,7 @@
         "to": "actor:example:unified_macro_demo:unified_macro_demo::GenericActor",
         "message": "unified_macro_demo::GetValue",
         "message_label": "GetValue",
-        "reply": "Option<T>",
+        "reply": null,
         "receiver_resolution": "exact",
         "message_resolution": "exact",
         "locations": [

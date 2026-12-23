@@ -91,10 +91,12 @@
         "message_label": "GetStatus",
         "reply": "handler_demo::Status",
         "reply_label": "Status",
+        "resolution": "exact",
         "candidates": [
           "actor:example:handler_demo:handler_demo::CounterActor",
           "actor:example:handler_demo:handler_demo::LoggerActor"
         ],
+        "inferred_candidates": [],
         "may_be_outside": false
       },
       {
@@ -105,10 +107,12 @@
         "message_label": "Ping",
         "reply": null,
         "reply_label": null,
+        "resolution": "exact",
         "candidates": [
           "actor:example:handler_demo:handler_demo::CounterActor",
           "actor:example:handler_demo:handler_demo::LoggerActor"
         ],
+        "inferred_candidates": [],
         "may_be_outside": false
       }
     ],

@@ -1,0 +1,5 @@
+# Fixture: a virtual workspace that is only read through
+# `cargo metadata --no-deps`. It is never built and has no lock file.
+[workspace]
+resolver = "2"
+members = ["app", "codegen", "facade", "mock", "notifier", "remote", "renamed", "router"]

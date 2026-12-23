@@ -1,0 +1,9 @@
+[package]
+name = "renamed"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+actors = { package = "rsactor", version = "0.17" }
+engine = { package = "router", path = "../router" }

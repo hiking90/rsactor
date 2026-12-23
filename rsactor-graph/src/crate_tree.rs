@@ -11,8 +11,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use quote::ToTokens;
-use syn::{Attribute, Item, Meta};
+use syn::ext::IdentExt;
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Expr, Item, Meta, Stmt, Token, Visibility};
 
 use crate::model::{Category, Location, Report};
 use crate::CrateSpec;
@@ -22,10 +23,16 @@ pub type ModId = usize;
 pub struct Module {
     /// Path segments below the crate root; empty for the root module.
     pub path: Vec<String>,
+    /// Visibility of the `mod` item; the crate root is never looked up by
+    /// name, so its value does not matter.
+    pub vis: Visibility,
+    /// The `mod` item is under a `cfg`, written on it or at the top of its file.
+    pub cfg: bool,
     /// Source file the module's items come from.
     pub file: PathBuf,
     pub parent: Option<ModId>,
-    pub children: BTreeMap<String, ModId>,
+    /// Several modules of one name are `cfg` alternatives.
+    pub children: BTreeMap<String, Vec<ModId>>,
     pub items: Vec<Item>,
 }
 
@@ -43,8 +50,8 @@ pub struct Crate {
 struct Dirs {
     /// Directory for `mod foo;` → `<children>/foo.rs` or `<children>/foo/mod.rs`.
     children: PathBuf,
-    /// Base for `#[path = ".."]`: the directory of the source file, extended
-    /// by the names of enclosing inline modules.
+    /// Base for `#[path = ".."]`: the directory of the source file, or the
+    /// same directory as `children` inside an inline module.
     path_attr_base: PathBuf,
 }
 
@@ -56,7 +63,7 @@ impl Crate {
             modules: Vec::new(),
         };
         let root = krate.spec.root.clone();
-        let items = parse_file(&root, base, report).unwrap_or_default();
+        let (items, _) = parse_file(&root, base, report).unwrap_or_default();
         let dir = root.parent().map(Path::to_path_buf).unwrap_or_default();
         let dirs = Dirs {
             children: dir.clone(),
@@ -90,6 +97,8 @@ impl Crate {
         let id = self.modules.len();
         self.modules.push(Module {
             path: path.clone(),
+            vis: Visibility::Inherited,
+            cfg: false,
             file: file.clone(),
             parent,
             children: BTreeMap::new(),
@@ -98,7 +107,7 @@ impl Crate {
 
         let mut kept = Vec::new();
         for item in items {
-            if is_cfg_test(item_attrs(&item)) {
+            if is_cfg_test(item_attrs(&item)) || is_test_fn(&item) {
                 continue;
             }
             let Item::Mod(module) = item else {
@@ -106,14 +115,21 @@ impl Crate {
                 continue;
             };
             let name = module.ident.to_string();
+            // `mod r#async;` lives in `async.rs`.
+            let file_name = module.ident.unraw().to_string();
             let mut child_path = path.clone();
             child_path.push(name.clone());
 
+            let mut cfg = has_cfg(&module.attrs);
             let child = match module.content {
                 Some((_, inner)) => {
+                    let dir = match path_attr(&module.attrs) {
+                        Some(path) => dirs.path_attr_base.join(path),
+                        None => dirs.children.join(&file_name),
+                    };
                     let child_dirs = Dirs {
-                        children: dirs.children.join(&name),
-                        path_attr_base: dirs.path_attr_base.join(&name),
+                        children: dir.clone(),
+                        path_attr_base: dir,
                     };
                     self.add_module(
                         Some(id),
@@ -127,31 +143,54 @@ impl Crate {
                     )
                 }
                 None => {
-                    let location = Some(location_of(&file, module.ident.span(), base));
-                    let Some(child_file) = locate_module_file(&module.attrs, &name, &dirs) else {
+                    let location = location_of(&file, module.ident.span(), base);
+                    let Some(child_file) = locate_module_file(&module.attrs, &file_name, &dirs)
+                    else {
                         report.push(
                             Category::Declaration,
                             location,
+                            None,
                             format!("module file for `mod {name};` not found"),
                         );
                         continue;
                     };
+                    // `cfg` alternatives that differ in visibility only:
+                    // `#[cfg(a)] pub mod x;` and `#[cfg(not(a))] mod x;`.
+                    let same = self.modules[id].children.get(&name);
+                    let same = same.into_iter().flatten().copied();
+                    let loaded = same
+                        .into_iter()
+                        .find(|&m| self.modules[m].file == child_file);
+                    if let Some(loaded) = loaded {
+                        if matches!(module.vis, Visibility::Public(_)) {
+                            self.modules[loaded].vis = module.vis;
+                        }
+                        continue;
+                    }
                     if !seen.insert(child_file.clone()) {
                         report.push(
                             Category::Declaration,
                             location,
-                            format!("module file {} loaded twice", child_file.display()),
+                            None,
+                            format!("module file {} loaded twice", relative(&child_file, base)),
                         );
                         continue;
                     }
-                    let inner = parse_file(&child_file, base, report).unwrap_or_default();
-                    let child_dir = module_dir_of(&child_file);
+                    let parsed = parse_file(&child_file, base, report);
+                    let (inner, cfg_in_file) = parsed.unwrap_or_default();
+                    cfg |= cfg_in_file;
+                    let file_dir = child_file
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default();
                     let child_dirs = Dirs {
-                        children: child_dir,
-                        path_attr_base: child_file
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_default(),
+                        // rustc treats a file loaded through `#[path]` like a
+                        // `mod.rs`: its own modules live next to it.
+                        children: match path_attr(&module.attrs) {
+                            Some(_) => file_dir.clone(),
+                            None => module_dir_of(&child_file),
+                        },
+                        path_attr_base: file_dir,
                     };
                     self.add_module(
                         Some(id),
@@ -165,35 +204,44 @@ impl Crate {
                     )
                 }
             };
-            self.modules[id].children.insert(name, child);
+            self.modules[child].vis = module.vis;
+            self.modules[child].cfg = cfg;
+            let children = &mut self.modules[id].children;
+            children.entry(name).or_default().push(child);
         }
         self.modules[id].items = kept;
         id
     }
 }
 
-fn parse_file(path: &Path, base: &Path, report: &mut Report) -> Option<Vec<Item>> {
-    let location = Some(Location {
+/// The items of a file, and whether it is under a `cfg` of its own: a
+/// `#![cfg(unix)]` at the top takes away the `mod` item too.
+fn parse_file(path: &Path, base: &Path, report: &mut Report) -> Option<(Vec<Item>, bool)> {
+    let location = Location {
         file: relative(path, base),
         line: 1,
-    });
+    };
     let source = match std::fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
             report.push(
                 Category::Declaration,
                 location,
+                None,
                 format!("cannot read: {error}"),
             );
             return None;
         }
     };
     match syn::parse_file(&source) {
-        Ok(file) => Some(file.items),
+        // `#![cfg(test)]` at the top of a module file.
+        Ok(file) if is_cfg_test(&file.attrs) => Some((Vec::new(), true)),
+        Ok(file) => Some((file.items, has_cfg(&file.attrs))),
         Err(error) => {
             report.push(
                 Category::Declaration,
                 location,
+                None,
                 format!("cannot parse: {error}"),
             );
             None
@@ -247,21 +295,68 @@ fn path_attr(attrs: &[Attribute]) -> Option<String> {
 /// from the scan.
 pub fn is_cfg_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
-            return false;
-        }
-        let Meta::List(list) = &attr.meta else {
-            return false;
-        };
-        let predicate = compact_tokens(&list.tokens.to_token_stream().to_string());
-        if predicate == "test" {
-            return true;
-        }
-        predicate
-            .strip_prefix("all(")
-            .and_then(|rest| rest.strip_suffix(')'))
-            .is_some_and(|inner| inner.split(',').any(|part| part.trim() == "test"))
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|predicate| requires_test(&predicate))
     })
+}
+
+/// `test`, or `all(..)` with such a predicate among its own arguments. A
+/// `test` inside `any(..)` is only one of several ways to be compiled in.
+fn requires_test(predicate: &Meta) -> bool {
+    match predicate {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|all| all.iter().any(requires_test)),
+        _ => false,
+    }
+}
+
+/// Under a `cfg`, so another declaration of the same name may take its place.
+pub fn has_cfg(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| attr.path().is_ident("cfg"))
+}
+
+/// `#[test]`, `#[tokio::test]`: test-only without a `cfg` of its own.
+fn is_test_fn(item: &Item) -> bool {
+    let Item::Fn(f) = item else { return false };
+    f.attrs.iter().any(|attr| {
+        let last = attr.path().segments.last();
+        last.is_some_and(|segment| segment.ident == "test")
+    })
+}
+
+/// The attributes written in front of a statement.
+pub fn stmt_attrs(stmt: &Stmt) -> &[Attribute] {
+    match stmt {
+        Stmt::Local(local) => &local.attrs,
+        Stmt::Item(item) => item_attrs(item),
+        Stmt::Expr(expr, _) => expr_attrs(expr),
+        Stmt::Macro(mac) => &mac.attrs,
+    }
+}
+
+/// syn attaches the attributes of a statement to the leftmost operand of its
+/// expression.
+fn expr_attrs(expr: &Expr) -> &[Attribute] {
+    macro_rules! attrs_of {
+        ($($variant:ident)*) => {
+            match expr {
+                Expr::Assign(e) => expr_attrs(&e.left),
+                Expr::Binary(e) => expr_attrs(&e.left),
+                Expr::Cast(e) => expr_attrs(&e.expr),
+                $(Expr::$variant(e) => &e.attrs,)*
+                _ => &[],
+            }
+        };
+    }
+    attrs_of! {
+        Array Async Await Block Break Call Closure Const Continue Field ForLoop Group If Index
+        Let Lit Loop Macro Match MethodCall Paren Path Range Reference Repeat Return Struct Try
+        Tuple Unary Unsafe While
+    }
 }
 
 pub fn item_attrs(item: &Item) -> &[Attribute] {
@@ -293,7 +388,9 @@ pub fn location_of(file: &Path, span: proc_macro2::Span, base: &Path) -> Locatio
 }
 
 pub fn relative(path: &Path, base: &Path) -> String {
-    let shown = path.strip_prefix(base).unwrap_or(path);
+    let Ok(shown) = path.strip_prefix(base) else {
+        return path.display().to_string();
+    };
     shown
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
