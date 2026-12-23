@@ -1,7 +1,7 @@
 // Copyright 2022 Jeff Kim <hiking90@gmail.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Example demonstrating the usage of UntypedActorWeak for weak references to actors.
+//! Example demonstrating the usage of ActorWeak for weak references to actors.
 //!
 //! This example shows:
 //! - Creating weak references from strong actor references
@@ -97,7 +97,7 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    println!("=== UntypedActorWeak Demo ===\n");
+    println!("=== ActorWeak Demo ===\n");
 
     // Spawn an actor
     let (actor_ref, join_handle) = spawn::<PingActor>("TestActor".to_string());
@@ -157,8 +157,8 @@ async fn main() -> Result<()> {
         println!("   Failed to upgrade weak reference - actor is no longer available");
     }
 
-    // Stop the actor via join handle
-    println!("7. Stopping actor...");
+    // The actor stopped when its last strong reference was dropped; collect the result
+    println!("7. Waiting for the actor's result...");
     if let Ok(actor_result) = join_handle.await {
         println!("   Actor stopped with result: {actor_result:?}");
     }
