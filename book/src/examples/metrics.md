@@ -1,6 +1,6 @@
 # Metrics Demo
 
-Reading an actor's metrics through its `ActorRef`: how many messages it has handled, how long handlers took on average and at most, how long the actor has been running, and when it was last active. The metrics exist only with the `metrics` feature. [Metrics](../advanced/metrics.md) describes each value.
+Reading an actor's metrics through its `ActorRef`: how many messages it has handled, how long handlers took on average and at most, how long the actor has been running, and when it was last active. The metrics exist only with the `metrics` feature. [Metrics](../guides/metrics.md) describes each value.
 
 ## What to look at
 

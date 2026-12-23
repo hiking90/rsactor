@@ -1,0 +1,1 @@
+{{#include ../../../docs/FAQ.md}}

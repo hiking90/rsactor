@@ -2,7 +2,11 @@
 
 The `ActorResult<T: Actor>` enum is returned when an actor's lifecycle completes. This is typically what you get when you `.await` the `JoinHandle` returned by `rsactor::spawn()`.
 
-It provides detailed information about how the actor terminated.
+It provides detailed information about how the actor terminated. The two enums are defined as follows:
+
+<!-- doctest
+use rsactor::Actor;
+-->
 
 ```rust
 /// Phase-specific payload of a failed actor lifecycle.
@@ -45,12 +49,14 @@ pub enum ActorResult<T: Actor> {
 1.  **`ActorResult::Completed { actor: T, killed: bool }`**
     *   Indicates that the actor finished its lifecycle without any errors defined by `T::Error`.
     *   `actor`: The instance of the actor. You can retrieve it if you need to inspect its final state.
-    *   `killed`: A boolean indicating if the actor was terminated via a `kill()` signal (`true`) or if it stopped gracefully (e.g., via `stop()` or by naturally ending its run loop) (`false`).
+    *   `killed`: A boolean indicating if the actor was terminated via a `kill()` signal (`true`) or if it stopped gracefully, via `stop()` or because its last `ActorRef` was dropped (`false`).
 
 2.  **`ActorResult::Failed { failure: ActorFailure<T>, killed: bool }`**
     *   Indicates that a lifecycle hook of the actor returned an error (`T::Error`).
     *   `failure`: The phase, the error, and the actor instance, which every variant except `OnStart` carries. Its accessors `phase()`, `error()`, `actor()` and `stop_error()` work on every variant; a `match` needs a `_` arm, because the enum is `#[non_exhaustive]`.
-    *   `killed`: A boolean indicating if the actor was attempting to stop due to a `kill()` signal when the failure occurred.
+    *   `killed`: `true` only if the actor was ended by `kill()` and its `on_stop` then returned the error. It is `false` in every other case, an `on_start` or `on_idle` error included.
+
+The task of an actor that panics returns no `ActorResult`: awaiting its `JoinHandle` gives `Err(JoinError)`.
 
 ### Utility Methods
 
@@ -63,15 +69,20 @@ pub enum ActorResult<T: Actor> {
 *   `is_startup_failed()`: Returns `true` if failed during `OnStart`.
 *   `is_runtime_failed()`: Returns `true` if failed during `OnIdle` or `OnIdleThenOnStop`.
 *   `is_stop_failed()`: Returns `true` if failed during `OnStop` or `OnIdleThenOnStop`.
+*   `is_cleanup_failed()`: Returns `true` if failed during `OnIdleThenOnStop`.
 *   `phase()`: Returns `Option<FailurePhase>`, whose variants are named after those of `ActorFailure`.
 *   `actor()`: Returns `Option<&T>` to the actor instance if available.
 *   `into_actor()`: Consumes self and returns `Option<T>`.
-*   `error()`: Returns `Option<&T::Error>` if failed.
+*   `error()`: Returns `Option<&T::Error>` if failed. For `OnIdleThenOnStop` it is the error of `on_idle`.
 *   `into_error()`: Consumes self and returns `Option<T::Error>`.
+*   `secondary_error()`: Returns the error of `on_stop` for `OnIdleThenOnStop`, and `None` otherwise. `into_secondary_error()` is the consuming form.
 *   `has_actor()`: Returns `true` if the result contains an actor instance.
-*   `to_result()`: Converts `ActorResult<T>` into `std::result::Result<T, T::Error>`.
+*   `into_result()`: Converts `ActorResult<T>` into `std::result::Result<T, T::Error>`. The `killed` flag and the phase are lost, and on failure so are the actor instance and the secondary error.
+*   `into_parts()`: Converts `ActorResult<T>` into `(Option<T>, Option<T::Error>)`, the actor instance and the error as far as each exists.
 
 ### Example Usage
+
+<!-- doctest -->
 
 ```rust
 use rsactor::{spawn_with_options, Actor, ActorRef, ActorWeak, ActorResult, FailurePhase, SpawnOptions};

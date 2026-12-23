@@ -6,6 +6,26 @@
 
 Weak references are created by calling `downgrade()` on an `ActorRef`, either as a method or as an associated function:
 
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef, ActorWeak};
+
+#[derive(Actor)]
+struct MyActor;
+
+struct MyMessage;
+
+#[message_handlers]
+impl MyActor {
+    #[handler]
+    async fn handle_message(&mut self, _msg: MyMessage, _: &ActorRef<Self>) {}
+}
+
+async fn example(actor_ref: ActorRef<MyActor>, weak_ref: ActorWeak<MyActor>) -> rsactor::Result<()> {
+{block}
+Ok(())
+}
+-->
+
 ```rust
 use rsactor::{ActorRef, ActorWeak};
 
@@ -40,7 +60,7 @@ The returned `ActorRef` keeps the actor from terminating by ref-drop for as long
 
 ## Checking Liveness
 
-`is_alive()` performs the same check as `upgrade()` without creating a strong reference:
+`is_alive()` performs the same check as `upgrade()` without returning a strong reference:
 
 ```rust
 // `false` means the actor is definitely stopped or stopping: every strong reference
@@ -65,6 +85,8 @@ With the `metrics` feature enabled, `ActorWeak::metrics()` keeps returning the a
 Your code must follow the same rule. Do not store a strong clone of the actor's own `ActorRef` in its state, and do not capture one in a stream passed to `subscribe_idle`. The runtime task owns both the actor value and its subscribed streams, so a strong self-reference there is never dropped: ref-drop termination can never happen. The actor then ends only through another path, such as `stop()` or `kill()` called from the actor's own code or through a reference upgraded from an `ActorWeak` kept elsewhere; if nothing takes such a path, the actor task runs for the life of the runtime. Store `actor_ref.downgrade()` instead and upgrade at each use.
 
 The following actor uses the `ActorWeak` it receives in `on_idle` for logging, and upgrades it only when it needs an `ActorRef` to send itself a message:
+
+<!-- doctest -->
 
 ```rust
 use futures::stream::StreamExt;
@@ -126,11 +148,18 @@ impl Heartbeat {
     }
 }
 
-// `on_idle` is driven only when the idle channel is enabled at spawn time.
-let (actor_ref, join_handle) = spawn_with_options::<Heartbeat>((), SpawnOptions::new().with_idle());
+#[tokio::main]
+async fn main() {
+    // `on_idle` is driven only when the idle channel is enabled at spawn time.
+    let (actor_ref, join_handle) =
+        spawn_with_options::<Heartbeat>((), SpawnOptions::new().with_idle());
+
+    actor_ref.stop().await;
+    let _ = join_handle.await;
+}
 ```
 
-Inside `on_stop`, do not rely on `upgrade()` to reach the actor itself. When the stop was caused by the last `ActorRef` being dropped, it returns `None`. After `stop()` or `kill()`, it can return `Some` while external references exist, but messages sent through it are discarded at shutdown rather than handled.
+Inside `on_stop`, do not rely on `upgrade()` to reach the actor itself. When the stop was caused by the last `ActorRef` being dropped, it returns `None`. After `stop()` it returns `Some`, because the stop signal being handled holds a strong reference until `on_stop` returns. After `kill()` it returns `Some` while an external reference or a queued message exists. In neither case is a message sent through it handled: a `tell` that the mailbox accepts is discarded at shutdown, and an `ask` waits for a reply that never comes.
 
 ## Common Patterns
 
@@ -138,11 +167,17 @@ Inside `on_stop`, do not rely on `upgrade()` to reach the actor itself. When the
 
 When actors reference each other, use weak references to break cycles:
 
+<!-- doctest
+use rsactor::{Actor, ActorRef, ActorWeak};
+-->
+
 ```rust
+#[derive(Actor)]
 struct ParentActor {
     children: Vec<ActorRef<ChildActor>>,  // Strong refs — parent owns children
 }
 
+#[derive(Actor)]
 struct ChildActor {
     parent: ActorWeak<ParentActor>,  // Weak ref — child doesn't keep parent alive
 }
@@ -153,6 +188,22 @@ If the child held an `ActorRef<ParentActor>` as well, each actor would hold a st
 ### Observer Pattern
 
 Hold observers by weak reference so that registering with the bus does not keep a listener running. When the last `ActorRef` to a listener is dropped elsewhere, the listener stops, and the bus drops its entry on the next notification:
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef, ActorWeak};
+
+#[derive(Clone)]
+struct Event;
+
+#[derive(Actor)]
+struct ListenerActor;
+
+#[message_handlers]
+impl ListenerActor {
+    #[handler]
+    async fn handle_event(&mut self, _event: Event, _: &ActorRef<Self>) {}
+}
+-->
 
 ```rust
 struct EventBus {

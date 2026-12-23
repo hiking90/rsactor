@@ -1,6 +1,6 @@
 # Tracing Demo
 
-One actor driven through ten numbered steps, with a `tracing` subscriber printing what rsActor logs for each of them: `ask`, `tell_with_timeout`, an `ask_with_timeout` that times out, a handler whose reply is an `Err`, and a graceful stop. The example runs with and without the `tracing` feature, and the difference between the two outputs is what the feature adds. [Tracing & Observability](../advanced/tracing.md) lists the spans and their fields.
+One actor driven through ten numbered steps, with a `tracing` subscriber printing what rsActor logs for each of them: `ask`, `tell_with_timeout`, an `ask_with_timeout` that times out, a handler whose reply is an `Err`, and a graceful stop. The example runs with and without the `tracing` feature, and the difference between the two outputs is what the feature adds. [Tracing & Observability](../guides/tracing.md) lists the spans and their fields.
 
 ## What to look at
 

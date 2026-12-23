@@ -1,9 +1,9 @@
 name: Deploy Book
 
 # Build the mdBook, and deploy it to GitHub Pages from the main branch.
-# A pull request only builds. The example pages include files from examples/,
-# so a change there triggers the workflow as well. docs/ is listed for the
-# book pages that are to include docs/ pages.
+# A pull request only builds. The example pages include files from examples/
+# and the pages under book/src/guides/ include pages of docs/, so a change in
+# either directory triggers the workflow as well.
 
 on:
   push:

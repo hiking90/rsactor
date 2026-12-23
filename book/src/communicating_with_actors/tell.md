@@ -4,10 +4,10 @@ The "tell" pattern, accessed via `actor_ref.tell(message)`, is used to send a me
 
 ### Characteristics of `tell`:
 
-*   **Asynchronous**: `actor_ref.tell(message)` returns a `Future` that completes once the message is enqueued into the actor's mailbox. It does *not* wait for the actor to process the message.
+*   **Asynchronous**: `actor_ref.tell(message)` returns a `Future` that completes once the message is enqueued into the actor's mailbox. It does *not* wait for the actor to process the message. While the mailbox is full, it waits for room.
 *   **No Direct Reply**: The sender does not receive a value back from the actor.
 *   **`Reply` Type**: For messages intended for `tell`, their handler typically returns `()`.
-*   **Error Handling**: Returns `Result<(), rsactor::Error>`. An error occurs if the actor is no longer alive.
+*   **Error Handling**: Returns `Result<(), rsactor::Error>`. The error is `Error::Send` when the mailbox is closed, which happens once the actor has stopped. A `tell` sent while the actor is still stopping can return `Ok(())` and be discarded; see [Dead Letter Tracking](../advanced/dead_letters.md).
 
 ### Usage Example:
 
@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
     logger_ref.tell(LogMessage("Application started successfully".to_string())).await?;
     logger_ref.tell(LogMessage("Processing item #123".to_string())).await?;
 
-    logger_ref.stop().await?;
+    logger_ref.stop().await;
     jh.await?;
     Ok(())
 }
@@ -51,6 +51,26 @@ async fn main() -> Result<()> {
 
 *   Similar to `tell`, but allows specifying a `Duration` as a timeout for enqueuing the message.
 *   Returns a `Timeout` error if the message cannot be enqueued within the given duration.
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use tracing::info;
+
+#[derive(Actor)]
+struct LoggerActor;
+
+struct LogMessage(String);
+
+#[message_handlers]
+impl LoggerActor {
+    #[handler]
+    async fn handle_log(&mut self, _msg: LogMessage, _: &ActorRef<Self>) {}
+}
+
+async fn example(logger_ref: ActorRef<LoggerActor>) {
+{block}
+}
+-->
 
 ```rust
 use std::time::Duration;
@@ -66,10 +86,31 @@ match logger_ref.tell_with_timeout(
 
 ### `blocking_tell`
 
-For sending messages from non-async contexts (e.g., `spawn_blocking` tasks):
+For sending messages from non-async contexts (e.g., `spawn_blocking` tasks). [Blocking Task Actors](../creating_actors/blocking_task_actors.md) lists the threads that may call it:
+
+<!-- doctest
+use rsactor::{message_handlers, Actor, ActorRef};
+use std::time::Duration;
+
+#[derive(Actor)]
+struct LoggerActor;
+
+struct LogMessage(String);
+
+#[message_handlers]
+impl LoggerActor {
+    #[handler]
+    async fn handle_log(&mut self, _msg: LogMessage, _: &ActorRef<Self>) {}
+}
+
+fn example(actor_ref: ActorRef<LoggerActor>) -> rsactor::Result<()> {
+{block}
+Ok(())
+}
+-->
 
 ```rust
-// Without timeout (most efficient)
+// Without a time limit
 actor_ref.blocking_tell(LogMessage("from blocking".into()), None)?;
 
 // With timeout
