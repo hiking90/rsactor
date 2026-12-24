@@ -13,7 +13,7 @@ stable interface, and changes to them are recorded.
 
 ## [Unreleased]
 
-## [0.18.0] - Unreleased
+## [0.18.0] - 2026-12-24
 
 Every entry compares this release with 0.17.x. Most breaking changes are
 reported by the compiler: the error types can now grow without another break,
