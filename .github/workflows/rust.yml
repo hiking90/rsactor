@@ -12,6 +12,8 @@ on:
   schedule:
     # Weekly dependency check
     - cron: '0 0 * * 0'
+  # Called by release.yml before it tags a release
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
