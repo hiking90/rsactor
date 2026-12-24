@@ -86,7 +86,9 @@ other; it is not called, so its assertions do not run.
 `build.rs` reports every broken rule as `page:line: message` and fails.
 
 1. Every fence has an info string. rustdoc and mdBook take a fence without one
-   for Rust; plain output is `text`.
+   for Rust; plain output is `text`. A Rust block is tagged `rust`, not `rs`:
+   GitHub and mdBook show a `rs` block as Rust, and the harness would not
+   compile it.
 2. A `rust,ignore` block has `<!-- doctest-ignore: reason -->` on the line
    above its fence. A block of the book that holds nothing but an
    `{{#include}}` needs none: the included file is compiled where it lives.

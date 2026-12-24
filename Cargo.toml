@@ -110,6 +110,10 @@ name = "dead_letter_reset_test"
 required-features = ["test-utils"]
 
 [[test]]
+name = "dead_letter_pending_send_test"
+required-features = ["test-utils"]
+
+[[test]]
 name = "deadlock_detection_tests"
 required-features = ["deadlock-detection"]
 

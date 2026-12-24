@@ -80,6 +80,7 @@ Two patterns:
 
 ### Feature Flags
 - `tracing` - Enables `#[tracing::instrument]` spans (logging via `tracing` crate is always available)
+- `log` - Enables tracing's `log` bridge (`tracing/log`): rsactor's `tracing` events reach a `log` logger as long as no `tracing` dispatcher has been set in the process
 - `metrics` - Actor performance metrics (message count, processing time, etc.)
 - `test-utils` - Testing utilities including dead letter counter
 - `deadlock-detection` - Runtime deadlock detection for `ask` cycles (panics on detection)
@@ -87,7 +88,7 @@ Two patterns:
 
 ### Actor Lifecycle
 1. **Creation**: `spawn()` calls `Actor::on_start()`
-2. **Idle**: `on_idle()` reacts to events from `Stream`s registered via `ActorRef::subscribe_idle`, running concurrently with message processing. Opt-in: enable the idle channel with `SpawnOptions::with_idle()`. (Replaced the removed `on_run()` in 0.16.0.)
+2. **Idle**: `on_idle()` is called for each event from a `Stream` registered via `ActorRef::subscribe_idle`. It runs in the actor's own loop, never at the same time as a message handler, and a waiting message is handled before a waiting idle event. Opt-in: enable the idle channel with `SpawnOptions::with_idle()`. (Replaced the removed `on_run()` in 0.16.0.)
 3. **Termination**: `on_stop()` called during graceful/immediate shutdown
 4. **Result**: `ActorResult` enum indicates completion or failure with detailed phase information
 

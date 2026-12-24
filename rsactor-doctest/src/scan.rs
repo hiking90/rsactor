@@ -212,6 +212,15 @@ fn check_block(fence: &Fence, context: &Context, in_book: bool, out: &mut Scan) 
         }
         return;
     }
+    if *language == "rs" {
+        // GitHub and mdBook show such a block as Rust.
+        violation(
+            line,
+            "a `rs` fence: write the language as `rust`, a `rs` block is shown as Rust and is \
+             not compiled here",
+        );
+        return;
+    }
     if *language != "rust" {
         return;
     }
@@ -741,6 +750,12 @@ fn main() {}
             3,
             "a fence without an info string",
         );
+    }
+
+    #[test]
+    fn r1_a_rs_fence_is_a_violation() {
+        assert_violation("Text\n\n```rs\nlet a = 1;\n```\n", false, 3, "a `rs` fence");
+        assert_violation("```rs,no_run\nlet a = 1;\n```\n", true, 1, "a `rs` fence");
     }
 
     #[test]

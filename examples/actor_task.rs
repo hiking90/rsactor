@@ -134,10 +134,10 @@ impl Actor for DataProcessorActor {
     }
 
     async fn on_stop(&mut self, _actor_weak: &ActorWeak<Self>, _killed: bool) -> Result<()> {
-        // Ask the task to stop. It also exits on its own if this channel is
-        // dropped, which is what happens when the actor is killed before
-        // `on_stop` can run to completion.
-        let _ = self.task_sender.send(TaskCommand::Stop).await;
+        // Ask the task to stop, without waiting: the task may itself be waiting
+        // for room in this actor's mailbox. If the command does not fit, the
+        // task ends when its next `tell` fails, after the mailbox has closed.
+        let _ = self.task_sender.try_send(TaskCommand::Stop);
         Ok(())
     }
 }
@@ -184,13 +184,13 @@ impl DataProcessorActor {
 
     #[handler]
     async fn handle_send_task_command(&mut self, msg: SendTaskCommand, _: &ActorRef<Self>) -> bool {
-        match self.task_sender.send(msg.0).await {
+        match self.task_sender.try_send(msg.0) {
             Ok(()) => {
                 info!("Sent command to background task");
                 true
             }
             Err(_) => {
-                info!("Failed to send command to background task");
+                info!("Command not sent: the background task's channel is full or closed");
                 false
             }
         }

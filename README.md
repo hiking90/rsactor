@@ -33,7 +33,7 @@ A Simple and Efficient In-Process Actor Model Implementation for Rust.
 ### Actor Lifecycle
 Three well-defined hooks for managing actor behavior:
 - `on_start`: Initializes the actor's state (required)
-- `on_idle`: Reacts to events yielded by `Stream`s registered with `subscribe_idle`, running concurrently with message processing. **Opt-in** via `SpawnOptions::with_idle()` (optional; replaced `on_run` in 0.16.0)
+- `on_idle`: Called for each event yielded by a `Stream` registered with `subscribe_idle`. It never runs at the same time as a message handler, and a waiting message is handled before a waiting idle event (see [FAQ](./docs/FAQ.md) Q22 for an exception with `tokio` older than 1.44). **Opt-in** via `SpawnOptions::with_idle()` (optional; replaced `on_run` in 0.16.0)
 - `on_stop`: Cleanup before termination, with `killed` flag for graceful vs immediate (optional)
 
 Supports **graceful termination** (`stop()`) and **immediate termination** (`kill()`) — both infallible since 0.16.0 — with the `ActorResult` enum representing lifecycle outcomes.

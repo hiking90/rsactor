@@ -810,6 +810,629 @@ impl ActorRefInner {
             expected_type,
         }
     }
+
+    /// Fails for an actor that was spawned without the priority channel. The
+    /// public priority methods call this before they box the message, so the
+    /// error costs no allocation. `caller` names the method in the warning;
+    /// the blocking methods log none.
+    fn check_priority_channel(&self, caller: Option<&'static str>) -> Result<()> {
+        if self.mailbox.priority().is_some() {
+            return Ok(());
+        }
+        if let Some(caller) = caller {
+            warn!("{caller} called on actor without a priority channel");
+        }
+        Err(Error::PriorityChannelNotEnabled { identity: self.id })
+    }
+
+    /// Unboxes the reply of an `ask`. Generic over the reply type only, so
+    /// every message with the same reply type shares one copy.
+    fn downcast_reply<R: 'static>(&self, reply: Box<dyn std::any::Any + Send>) -> Result<R> {
+        match reply.downcast::<R>() {
+            Ok(reply) => Ok(*reply),
+            Err(_) => Err(self.reply_downcast_failed(std::any::type_name::<R>())),
+        }
+    }
+
+    /// Type-erased body of [`ActorRef::tell_with_timeout`].
+    async fn tell_with_timeout(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        timeout: Duration,
+    ) -> Result<()> {
+        debug!(
+            timeout_ms = timeout.as_millis(),
+            "Sending tell message with timeout"
+        );
+
+        // `detect_self_deadlock = false`: a full-mailbox self-send through this
+        // method is bounded by `timeout` and resolves as a recoverable
+        // `Error::Timeout`, so it is not a deadlock.
+        let send = self.tell(payload, message_type, false);
+        let result = tokio::time::timeout(timeout, send).await.map_err(|_| {
+            crate::dead_letter::record_erased(
+                self.id,
+                crate::dead_letter::DeadLetterReason::Timeout,
+                Operation::Tell,
+                message_type,
+            );
+            Error::Timeout {
+                identity: self.id,
+                timeout,
+                operation: Operation::Tell,
+            }
+        })?;
+
+        match &result {
+            Ok(_) => debug!("Tell with timeout completed successfully"),
+            Err(e) => warn!(error = %e, "Tell with timeout failed"),
+        }
+
+        result
+    }
+
+    /// Type-erased body of [`ActorRef::ask_with_timeout`] and of
+    /// `blocking_ask` with a timeout. See [`ask`](Self::ask) for the role of
+    /// `operation`.
+    async fn ask_with_timeout(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        timeout: Duration,
+        operation: Operation,
+        timer: Timer,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
+        debug!(
+            timeout_ms = timeout.as_millis(),
+            "Sending ask message with timeout"
+        );
+
+        // Pinned here to store it once. The block drops it before the record.
+        let outcome = {
+            let send_and_wait = std::pin::pin!(self.ask(payload, message_type, operation));
+            timer.timeout(timeout, send_and_wait).await
+        };
+        let result = outcome.map_err(|_| {
+            crate::dead_letter::record_erased(
+                self.id,
+                crate::dead_letter::DeadLetterReason::Timeout,
+                operation,
+                message_type,
+            );
+            Error::Timeout {
+                identity: self.id,
+                timeout,
+                operation,
+            }
+        })?;
+
+        match &result {
+            Ok(_) => debug!("Ask with timeout completed successfully"),
+            Err(e) => warn!(error = %e, "Ask with timeout failed"),
+        }
+
+        result
+    }
+
+    /// Type-erased body of [`ActorRef::tell_priority`].
+    async fn tell_priority(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let Some(priority) = self.mailbox.priority() else {
+            warn!("tell_priority called on actor without a priority channel");
+            return Err(Error::PriorityChannelNotEnabled { identity: self.id });
+        };
+
+        let envelope = MailboxMessage::Envelope {
+            payload,
+            reply_channel: None,
+            actor_ref: Arc::clone(self),
+            ask_edge: Default::default(),
+        };
+
+        debug!(
+            timeout_ms = timeout.as_millis(),
+            "Sending priority tell message"
+        );
+
+        let send_fut = priority.send(envelope);
+        let result = match tokio::time::timeout(timeout, send_fut).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => {
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::ActorStopped,
+                    Operation::TellPriority,
+                    message_type,
+                );
+                Err(Error::Send {
+                    identity: self.id,
+                    details: "Priority channel closed",
+                })
+            }
+            Err(_) => {
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::Timeout,
+                    Operation::TellPriority,
+                    message_type,
+                );
+                Err(Error::Timeout {
+                    identity: self.id,
+                    timeout,
+                    operation: Operation::TellPriority,
+                })
+            }
+        };
+
+        match &result {
+            Ok(_) => debug!("Priority tell message sent successfully"),
+            Err(e) => warn!(error = %e, "Priority tell failed"),
+        }
+
+        result
+    }
+
+    /// Type-erased body of [`ActorRef::ask_priority`] and
+    /// [`ActorRef::blocking_ask_priority`]. See [`ask`](Self::ask) for the role
+    /// of `operation`.
+    async fn ask_priority(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        timeout: Duration,
+        operation: Operation,
+        timer: Timer,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
+        let Some(priority) = self.mailbox.priority() else {
+            warn!("ask_priority called on actor without a priority channel");
+            return Err(Error::PriorityChannelNotEnabled { identity: self.id });
+        };
+
+        // Deadlock detection: a priority ask still parks the calling actor's
+        // message loop while it awaits the reply, so a cycle through the priority
+        // channel stalls just like a regular `ask` (here bounded by `timeout`).
+        // Register the edge before sending and hold the guard across the wait so
+        // the cycle is detected immediately instead of only timing out.
+        //
+        // A graceful stop closes the priority channel before `on_stop` runs. The
+        // send below then fails without waiting, so it cannot close a cycle.
+        #[cfg(feature = "deadlock-detection")]
+        let _guard = if priority.is_closed() {
+            None
+        } else {
+            crate::register_ask_edge(self.id, operation.as_str())
+        };
+        #[cfg(feature = "deadlock-detection")]
+        let ask_edge = _guard.as_ref().map(|g| g.token());
+        #[cfg(not(feature = "deadlock-detection"))]
+        let ask_edge = ();
+
+        let send_and_wait = async {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let envelope = MailboxMessage::Envelope {
+                payload,
+                reply_channel: Some(reply_tx),
+                actor_ref: Arc::clone(self),
+                ask_edge,
+            };
+
+            // Dropped after the record, see `tell`.
+            if let Err(mut unsent) = priority.send(envelope).await {
+                // The edge goes before the record: the wait is over, and the
+                // actor's `on_stop` may be asking the caller by now.
+                if let MailboxMessage::Envelope { ask_edge, .. } = &mut unsent.0 {
+                    *ask_edge = Default::default();
+                }
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::ActorStopped,
+                    operation,
+                    message_type,
+                );
+                return Err(Error::Send {
+                    identity: self.id,
+                    details: "Priority channel closed",
+                });
+            }
+
+            match reply_rx.await {
+                Ok(reply_any) => Ok(reply_any),
+                Err(_) => {
+                    crate::dead_letter::record_erased(
+                        self.id,
+                        crate::dead_letter::DeadLetterReason::ReplyDropped,
+                        operation,
+                        message_type,
+                    );
+                    Err(Error::Receive {
+                        identity: self.id,
+                        details: "Reply channel closed unexpectedly",
+                    })
+                }
+            }
+        };
+
+        // Pinned in a block for the reasons given in `ask_with_timeout`.
+        let outcome = {
+            let send_and_wait = std::pin::pin!(send_and_wait);
+            timer.timeout(timeout, send_and_wait).await
+        };
+        // The wait is over, so the edge goes before the record here as well.
+        #[cfg(feature = "deadlock-detection")]
+        drop(_guard);
+        match outcome {
+            Ok(inner) => inner,
+            Err(_) => {
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::Timeout,
+                    operation,
+                    message_type,
+                );
+                Err(Error::Timeout {
+                    identity: self.id,
+                    timeout,
+                    operation,
+                })
+            }
+        }
+    }
+
+    /// Type-erased body of [`ActorRef::blocking_tell_priority`].
+    fn blocking_tell_priority(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let Some(priority) = self.mailbox.priority() else {
+            return Err(Error::PriorityChannelNotEnabled { identity: self.id });
+        };
+
+        let envelope = MailboxMessage::Envelope {
+            payload,
+            reply_channel: None,
+            actor_ref: Arc::clone(self),
+            ask_edge: Default::default(),
+        };
+
+        // Hot path (every context): the priority slot is empty — a single
+        // lock-free `try_send` completes the call. In particular this skips
+        // `block_in_place` on multi-thread-runtime workers, which migrates
+        // the whole worker loop to another thread and back even when the
+        // send itself is immediately ready.
+        let envelope = match priority.try_send(envelope) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::ActorStopped,
+                    Operation::BlockingTellPriority,
+                    message_type,
+                );
+                warn!("Failed to send blocking priority tell: priority channel closed");
+                return Err(Error::Send {
+                    identity: self.id,
+                    details: "Priority channel closed",
+                });
+            }
+            Err(mpsc::error::TrySendError::Full(env)) => env,
+        };
+
+        // Priority slot occupied: await admission on this thread, with the
+        // timeout.
+        let identity = self.id;
+        block_on_with_deadline(timeout, |timer| async move {
+            match timer.timeout(timeout, priority.send(envelope)).await {
+                Ok(Ok(())) => {
+                    debug!("Blocking priority tell message sent successfully");
+                    Ok(())
+                }
+                Ok(Err(_)) => {
+                    crate::dead_letter::record_erased(
+                        identity,
+                        crate::dead_letter::DeadLetterReason::ActorStopped,
+                        Operation::BlockingTellPriority,
+                        message_type,
+                    );
+                    warn!("Failed to send blocking priority tell: priority channel closed");
+                    Err(Error::Send {
+                        identity,
+                        details: "Priority channel closed",
+                    })
+                }
+                Err(_) => {
+                    crate::dead_letter::record_erased(
+                        identity,
+                        crate::dead_letter::DeadLetterReason::Timeout,
+                        Operation::BlockingTellPriority,
+                        message_type,
+                    );
+                    warn!(
+                        timeout_ms = timeout.as_millis(),
+                        "Blocking priority tell timed out awaiting slot admission"
+                    );
+                    Err(Error::Timeout {
+                        identity,
+                        timeout,
+                        operation: Operation::BlockingTellPriority,
+                    })
+                }
+            }
+        })
+    }
+
+    /// Type-erased body of [`ActorRef::blocking_ask_priority`].
+    fn blocking_ask_priority(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        timeout: Duration,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
+        if self.mailbox.priority().is_none() {
+            return Err(Error::PriorityChannelNotEnabled { identity: self.id });
+        }
+
+        block_on_with_deadline(timeout, |timer| {
+            self.ask_priority(
+                payload,
+                message_type,
+                timeout,
+                Operation::BlockingAskPriority,
+                timer,
+            )
+        })
+    }
+
+    /// Type-erased body of [`ActorRef::blocking_tell`].
+    fn blocking_tell(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        let envelope = MailboxMessage::Envelope {
+            payload,
+            reply_channel: None,         // reply_channel is None for tell
+            actor_ref: Arc::clone(self), // Include the actor ref for context
+            ask_edge: Default::default(),
+        };
+
+        debug!("Sending blocking tell message (fire-and-forget)");
+
+        // Hot path (every context): room in the mailbox — a single lock-free
+        // `try_send` completes the call. In particular this skips
+        // `block_in_place` on multi-thread-runtime workers, which migrates
+        // the whole worker loop to another thread and back (microseconds of
+        // scheduler churn) even when the send itself is immediately ready.
+        let envelope = match self.mailbox.regular().try_send(envelope) {
+            Ok(()) => {
+                debug!("Blocking tell message sent successfully");
+                return Ok(());
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::ActorStopped,
+                    Operation::BlockingTell,
+                    message_type,
+                );
+                warn!("Failed to send blocking tell message: mailbox channel closed");
+                return Err(Error::Send {
+                    identity: self.id,
+                    details: "Mailbox channel closed",
+                });
+            }
+            Err(mpsc::error::TrySendError::Full(env)) => {
+                // A timeout-less blocking self-send on a full mailbox is the
+                // same unrecoverable deadlock as the async `tell` case.
+                #[cfg(feature = "deadlock-detection")]
+                if timeout.is_none() {
+                    self.panic_if_self_send_on_full("blocking_tell");
+                }
+                env
+            }
+        };
+
+        // Mailbox full: await admission.
+        let identity = self.id;
+        match timeout {
+            Some(timeout) => {
+                let mailbox = self.mailbox.regular();
+                block_on_with_deadline(timeout, |timer| async move {
+                    match timer.timeout(timeout, mailbox.send(envelope)).await {
+                        Ok(Ok(())) => {
+                            debug!("Blocking tell message sent successfully");
+                            Ok(())
+                        }
+                        Ok(Err(_)) => {
+                            crate::dead_letter::record_erased(
+                                identity,
+                                crate::dead_letter::DeadLetterReason::ActorStopped,
+                                Operation::BlockingTell,
+                                message_type,
+                            );
+                            warn!("Failed to send blocking tell message: mailbox channel closed");
+                            Err(Error::Send {
+                                identity,
+                                details: "Mailbox channel closed",
+                            })
+                        }
+                        Err(_) => {
+                            crate::dead_letter::record_erased(
+                                identity,
+                                crate::dead_letter::DeadLetterReason::Timeout,
+                                Operation::BlockingTell,
+                                message_type,
+                            );
+                            warn!(
+                                timeout_ms = timeout.as_millis(),
+                                "Blocking tell timed out awaiting mailbox admission"
+                            );
+                            Err(Error::Timeout {
+                                identity,
+                                timeout,
+                                operation: Operation::BlockingTell,
+                            })
+                        }
+                    }
+                })
+            }
+            None => {
+                if let Some(handle) = current_multi_thread_handle() {
+                    return block_on_current_runtime(handle, async {
+                        let mailbox = self.mailbox.regular();
+                        mailbox.send(envelope).await.map_err(|_| {
+                            crate::dead_letter::record_erased(
+                                identity,
+                                crate::dead_letter::DeadLetterReason::ActorStopped,
+                                Operation::BlockingTell,
+                                message_type,
+                            );
+                            warn!("Failed to send blocking tell message: mailbox channel closed");
+                            Error::Send {
+                                identity,
+                                details: "Mailbox channel closed",
+                            }
+                        })
+                    });
+                }
+
+                // `blocking_send` carries tokio's own guard: in any async
+                // context (a `current_thread` runtime worker, or a thread
+                // driving `block_on`) it panics with "Cannot block the current
+                // thread from within a runtime" instead of parking — and
+                // thereby starving — the runtime that must drive the target
+                // actor. Do NOT route around that panic with a dedicated
+                // thread: the park would turn the loud failure into a silent,
+                // kill-proof deadlock of every actor on the caller's runtime.
+                let mailbox = self.mailbox.regular();
+                let result = mailbox.blocking_send(envelope).map_err(|_| {
+                    crate::dead_letter::record_erased(
+                        identity,
+                        crate::dead_letter::DeadLetterReason::ActorStopped,
+                        Operation::BlockingTell,
+                        message_type,
+                    );
+                    Error::Send {
+                        identity,
+                        details: "Mailbox channel closed",
+                    }
+                });
+
+                match &result {
+                    Ok(_) => debug!("Blocking tell message sent successfully"),
+                    Err(e) => warn!(error = %e, "Failed to send blocking tell message"),
+                }
+
+                result
+            }
+        }
+    }
+
+    /// Type-erased body of [`ActorRef::blocking_ask`].
+    fn blocking_ask(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+        timeout: Option<Duration>,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
+        match timeout {
+            // Waits on this thread in every context that may block.
+            Some(t) => block_on_with_deadline(t, |timer| {
+                self.ask_with_timeout(payload, message_type, t, Operation::BlockingAsk, timer)
+            }),
+            // In a multi-thread runtime, `block_in_place` makes the wait safe
+            // to call from async contexts; elsewhere tokio's blocking calls
+            // wait.
+            None => match current_multi_thread_handle() {
+                Some(handle) => block_on_current_runtime(
+                    handle,
+                    self.ask(payload, message_type, Operation::BlockingAsk),
+                ),
+                None => self.blocking_ask_no_timeout(payload, message_type),
+            },
+        }
+    }
+
+    /// `blocking_ask` without a timeout, outside a multi-thread runtime.
+    fn blocking_ask_no_timeout(
+        self: &Arc<Self>,
+        payload: Box<dyn crate::PayloadHandler>,
+        message_type: &'static str,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
+        debug!("Sending blocking ask message and waiting for reply");
+
+        // Deadlock detection: see `ask`.
+        #[cfg(feature = "deadlock-detection")]
+        let _guard = crate::register_ask_edge(self.id, Operation::BlockingAsk.as_str());
+        #[cfg(feature = "deadlock-detection")]
+        let ask_edge = _guard.as_ref().map(|g| g.token());
+        #[cfg(not(feature = "deadlock-detection"))]
+        let ask_edge = ();
+
+        // `blocking_send`/`blocking_recv` carry tokio's own guard: in any
+        // async context (a `current_thread` runtime worker, or a thread
+        // driving `block_on`) they panic with "Cannot block the current
+        // thread from within a runtime" instead of parking — and thereby
+        // starving — the runtime that must drive the target actor. Do NOT
+        // route around that panic with a dedicated thread: the park would
+        // turn the loud failure into a silent, kill-proof deadlock of every
+        // actor on the caller's runtime. The panic fires before the message
+        // is admitted, so it has no side effects.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let envelope = MailboxMessage::Envelope {
+            payload,
+            reply_channel: Some(reply_tx),
+            actor_ref: Arc::clone(self), // Include the actor ref for context
+            ask_edge,
+        };
+
+        let mailbox = self.mailbox.regular();
+        mailbox.blocking_send(envelope).map_err(|_| {
+            crate::dead_letter::record_erased(
+                self.id,
+                crate::dead_letter::DeadLetterReason::ActorStopped,
+                Operation::BlockingAsk,
+                message_type,
+            );
+
+            warn!("Failed to send blocking ask message: mailbox channel closed");
+
+            Error::Send {
+                identity: self.id,
+                details: "Mailbox channel closed",
+            }
+        })?;
+
+        match reply_rx.blocking_recv() {
+            Ok(reply_any) => {
+                // Logged on receipt, before the caller downcasts the reply;
+                // see `ask`.
+                debug!("Blocking ask reply received successfully");
+                Ok(reply_any)
+            }
+            Err(_recv_err) => {
+                crate::dead_letter::record_erased(
+                    self.id,
+                    crate::dead_letter::DeadLetterReason::ReplyDropped,
+                    Operation::BlockingAsk,
+                    message_type,
+                );
+
+                warn!("Blocking ask reply channel closed unexpectedly");
+                Err(Error::Receive {
+                    identity: self.id,
+                    details: "Reply channel closed unexpectedly",
+                })
+            }
+        }
+    }
 }
 
 impl<T: Actor> ActorRef<T> {
@@ -841,35 +1464,10 @@ impl<T: Actor> ActorRef<T> {
         T: Message<M>,
         M: Send + 'static,
     {
-        debug!(
-            timeout_ms = timeout.as_millis(),
-            "Sending tell message with timeout"
-        );
-
-        // `detect_self_deadlock = false`: a full-mailbox self-send through this
-        // method is bounded by `timeout` and resolves as a recoverable
-        // `Error::Timeout`, so it is not a deadlock.
         let payload = crate::erase_payload::<T, M>(msg);
-        let send = self.inner.tell(payload, std::any::type_name::<M>(), false);
-        let result = tokio::time::timeout(timeout, send).await.map_err(|_| {
-            crate::dead_letter::record::<M>(
-                self.identity(),
-                crate::dead_letter::DeadLetterReason::Timeout,
-                Operation::Tell,
-            );
-            Error::Timeout {
-                identity: self.identity(),
-                timeout,
-                operation: Operation::Tell,
-            }
-        })?;
-
-        match &result {
-            Ok(_) => debug!("Tell with timeout completed successfully"),
-            Err(e) => warn!(error = %e, "Tell with timeout failed"),
-        }
-
-        result
+        self.inner
+            .tell_with_timeout(payload, std::any::type_name::<M>(), timeout)
+            .await
     }
 
     /// Sends a message to the actor and awaits a reply.
@@ -942,12 +1540,7 @@ impl<T: Actor> ActorRef<T> {
                 operation,
             )
             .await?;
-        match reply_any.downcast::<T::Reply>() {
-            Ok(reply) => Ok(*reply),
-            Err(_) => Err(self
-                .inner
-                .reply_downcast_failed(std::any::type_name::<T::Reply>())),
-        }
+        self.inner.downcast_reply(reply_any)
     }
 
     /// Sends a message to the actor and awaits a reply with a timeout.
@@ -1007,54 +1600,17 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        self.ask_timeout_inner(msg, timeout, Operation::Ask, Timer::Runtime)
-            .await
-    }
-
-    /// Shared implementation of [`ask_with_timeout`](Self::ask_with_timeout)
-    /// and `blocking_ask` with a timeout. See [`ask_inner`](Self::ask_inner)
-    /// for the role of `operation`.
-    async fn ask_timeout_inner<M>(
-        &self,
-        msg: M,
-        timeout: Duration,
-        operation: Operation,
-        timer: Timer,
-    ) -> Result<T::Reply>
-    where
-        T: Message<M>,
-        M: Send + 'static,
-        T::Reply: Send + 'static,
-    {
-        debug!(
-            timeout_ms = timeout.as_millis(),
-            "Sending ask message with timeout"
-        );
-
-        // Pinned here to store it once. The block drops it before the record.
-        let outcome = {
-            let send_and_wait = std::pin::pin!(self.ask_inner(msg, operation));
-            timer.timeout(timeout, send_and_wait).await
-        };
-        let result = outcome.map_err(|_| {
-            crate::dead_letter::record::<M>(
-                self.identity(),
-                crate::dead_letter::DeadLetterReason::Timeout,
-                operation,
-            );
-            Error::Timeout {
-                identity: self.identity(),
+        let reply_any = self
+            .inner
+            .ask_with_timeout(
+                crate::erase_payload::<T, M>(msg),
+                std::any::type_name::<M>(),
                 timeout,
-                operation,
-            }
-        })?;
-
-        match &result {
-            Ok(_) => debug!("Ask with timeout completed successfully"),
-            Err(e) => warn!(error = %e, "Ask with timeout failed"),
-        }
-
-        result
+                Operation::Ask,
+                Timer::Runtime,
+            )
+            .await?;
+        self.inner.downcast_reply(reply_any)
     }
 
     /// Sends a message through the priority channel without awaiting a reply (fire-and-forget).
@@ -1101,59 +1657,15 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T: Message<M>,
     {
-        let Some(priority) = self.inner.mailbox.priority() else {
-            warn!("tell_priority called on actor without a priority channel");
-            return Err(Error::PriorityChannelNotEnabled {
-                identity: self.identity(),
-            });
-        };
-
-        let envelope = MailboxMessage::Envelope {
-            payload: crate::erase_payload::<T, M>(msg),
-            reply_channel: None,
-            actor_ref: self.inner.clone(),
-            ask_edge: Default::default(),
-        };
-
-        debug!(
-            timeout_ms = timeout.as_millis(),
-            "Sending priority tell message"
-        );
-
-        let send_fut = priority.send(envelope);
-        let result = match tokio::time::timeout(timeout, send_fut).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::ActorStopped,
-                    Operation::TellPriority,
-                );
-                Err(Error::Send {
-                    identity: self.identity(),
-                    details: "Priority channel closed",
-                })
-            }
-            Err(_) => {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::Timeout,
-                    Operation::TellPriority,
-                );
-                Err(Error::Timeout {
-                    identity: self.identity(),
-                    timeout,
-                    operation: Operation::TellPriority,
-                })
-            }
-        };
-
-        match &result {
-            Ok(_) => debug!("Priority tell message sent successfully"),
-            Err(e) => warn!(error = %e, "Priority tell failed"),
-        }
-
-        result
+        // Checked before the message is boxed.
+        self.inner.check_priority_channel(Some("tell_priority"))?;
+        self.inner
+            .tell_priority(
+                crate::erase_payload::<T, M>(msg),
+                std::any::type_name::<M>(),
+                timeout,
+            )
+            .await
     }
 
     /// Sends a message through the priority channel and awaits a typed reply.
@@ -1210,124 +1722,19 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        self.ask_priority_inner(msg, timeout, Operation::AskPriority, Timer::Runtime)
-            .await
-    }
-
-    /// Shared implementation of [`ask_priority`](Self::ask_priority) and
-    /// [`blocking_ask_priority`](Self::blocking_ask_priority). `operation`
-    /// labels dead letters, deadlock-detection edges, and [`Error::Timeout`]
-    /// so the reported operation always matches the public API the caller
-    /// actually invoked, regardless of execution path.
-    async fn ask_priority_inner<M>(
-        &self,
-        msg: M,
-        timeout: Duration,
-        operation: Operation,
-        timer: Timer,
-    ) -> Result<T::Reply>
-    where
-        T: Message<M>,
-        M: Send + 'static,
-        T::Reply: Send + 'static,
-    {
-        let Some(priority) = self.inner.mailbox.priority() else {
-            warn!("ask_priority called on actor without a priority channel");
-            return Err(Error::PriorityChannelNotEnabled {
-                identity: self.identity(),
-            });
-        };
-
-        // Deadlock detection: a priority ask still parks the calling actor's
-        // message loop while it awaits the reply, so a cycle through the priority
-        // channel stalls just like a regular `ask` (here bounded by `timeout`).
-        // Register the edge before sending and hold the guard across the wait so
-        // the cycle is detected immediately instead of only timing out.
-        //
-        // A graceful stop closes the priority channel before `on_stop` runs. The
-        // send below then fails without waiting, so it cannot close a cycle.
-        #[cfg(feature = "deadlock-detection")]
-        let _guard = if priority.is_closed() {
-            None
-        } else {
-            crate::register_ask_edge(self.identity(), operation.as_str())
-        };
-        #[cfg(feature = "deadlock-detection")]
-        let ask_edge = _guard.as_ref().map(|g| g.token());
-        #[cfg(not(feature = "deadlock-detection"))]
-        let ask_edge = ();
-
-        let send_and_wait = async {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            let envelope = MailboxMessage::Envelope {
-                payload: crate::erase_payload::<T, M>(msg),
-                reply_channel: Some(reply_tx),
-                actor_ref: self.inner.clone(),
-                ask_edge,
-            };
-
-            // Dropped after the record, see `ActorRefInner::tell`.
-            if let Err(mut unsent) = priority.send(envelope).await {
-                // The edge goes before the record: the wait is over, and the
-                // actor's `on_stop` may be asking the caller by now.
-                if let MailboxMessage::Envelope { ask_edge, .. } = &mut unsent.0 {
-                    *ask_edge = Default::default();
-                }
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::ActorStopped,
-                    operation,
-                );
-                return Err(Error::Send {
-                    identity: self.identity(),
-                    details: "Priority channel closed",
-                });
-            }
-
-            match reply_rx.await {
-                Ok(reply_any) => match reply_any.downcast::<T::Reply>() {
-                    Ok(reply) => Ok(*reply),
-                    Err(_) => Err(self
-                        .inner
-                        .reply_downcast_failed(std::any::type_name::<T::Reply>())),
-                },
-                Err(_) => {
-                    crate::dead_letter::record::<M>(
-                        self.identity(),
-                        crate::dead_letter::DeadLetterReason::ReplyDropped,
-                        operation,
-                    );
-                    Err(Error::Receive {
-                        identity: self.identity(),
-                        details: "Reply channel closed unexpectedly",
-                    })
-                }
-            }
-        };
-
-        // Pinned in a block for the reasons given in `ask_timeout_inner`.
-        let outcome = {
-            let send_and_wait = std::pin::pin!(send_and_wait);
-            timer.timeout(timeout, send_and_wait).await
-        };
-        // The wait is over, so the edge goes before the record here as well.
-        #[cfg(feature = "deadlock-detection")]
-        drop(_guard);
-        match outcome {
-            Ok(inner) => inner,
-            Err(_) => {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::Timeout,
-                    operation,
-                );
-                Err(Error::Timeout {
-                    identity: self.identity(),
-                    timeout,
-                    operation,
-                })
-            }
-        }
+        // Checked before the message is boxed.
+        self.inner.check_priority_channel(Some("ask_priority"))?;
+        let reply_any = self
+            .inner
+            .ask_priority(
+                crate::erase_payload::<T, M>(msg),
+                std::any::type_name::<M>(),
+                timeout,
+                Operation::AskPriority,
+                Timer::Runtime,
+            )
+            .await?;
+        self.inner.downcast_reply(reply_any)
     }
 
     /// Blocking equivalent of [`tell_priority`](Self::tell_priority). `timeout` is
@@ -1382,80 +1789,13 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T: Message<M>,
     {
-        let Some(priority) = self.inner.mailbox.priority() else {
-            return Err(Error::PriorityChannelNotEnabled {
-                identity: self.identity(),
-            });
-        };
-
-        let envelope = MailboxMessage::Envelope {
-            payload: crate::erase_payload::<T, M>(msg),
-            reply_channel: None,
-            actor_ref: self.inner.clone(),
-            ask_edge: Default::default(),
-        };
-
-        // Hot path (every context): the priority slot is empty — a single
-        // lock-free `try_send` completes the call. In particular this skips
-        // `block_in_place` on multi-thread-runtime workers, which migrates
-        // the whole worker loop to another thread and back even when the
-        // send itself is immediately ready.
-        let envelope = match priority.try_send(envelope) {
-            Ok(()) => return Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::ActorStopped,
-                    Operation::BlockingTellPriority,
-                );
-                warn!("Failed to send blocking priority tell: priority channel closed");
-                return Err(Error::Send {
-                    identity: self.identity(),
-                    details: "Priority channel closed",
-                });
-            }
-            Err(mpsc::error::TrySendError::Full(env)) => env,
-        };
-
-        // Priority slot occupied: await admission on this thread, with the
-        // timeout.
-        let identity = self.identity();
-        block_on_with_deadline(timeout, |timer| async move {
-            match timer.timeout(timeout, priority.send(envelope)).await {
-                Ok(Ok(())) => {
-                    debug!("Blocking priority tell message sent successfully");
-                    Ok(())
-                }
-                Ok(Err(_)) => {
-                    crate::dead_letter::record::<M>(
-                        identity,
-                        crate::dead_letter::DeadLetterReason::ActorStopped,
-                        Operation::BlockingTellPriority,
-                    );
-                    warn!("Failed to send blocking priority tell: priority channel closed");
-                    Err(Error::Send {
-                        identity,
-                        details: "Priority channel closed",
-                    })
-                }
-                Err(_) => {
-                    crate::dead_letter::record::<M>(
-                        identity,
-                        crate::dead_letter::DeadLetterReason::Timeout,
-                        Operation::BlockingTellPriority,
-                    );
-                    warn!(
-                        timeout_ms = timeout.as_millis(),
-                        "Blocking priority tell timed out awaiting slot admission"
-                    );
-                    Err(Error::Timeout {
-                        identity,
-                        timeout,
-                        operation: Operation::BlockingTellPriority,
-                    })
-                }
-            }
-        })
+        // Checked before the message is boxed.
+        self.inner.check_priority_channel(None)?;
+        self.inner.blocking_tell_priority(
+            crate::erase_payload::<T, M>(msg),
+            std::any::type_name::<M>(),
+            timeout,
+        )
     }
 
     /// Blocking equivalent of [`ask_priority`](Self::ask_priority). `timeout` is
@@ -1517,15 +1857,14 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        if self.inner.mailbox.priority().is_none() {
-            return Err(Error::PriorityChannelNotEnabled {
-                identity: self.identity(),
-            });
-        }
-
-        block_on_with_deadline(timeout, |timer| {
-            self.ask_priority_inner(msg, timeout, Operation::BlockingAskPriority, timer)
-        })
+        // Checked before the message is boxed.
+        self.inner.check_priority_channel(None)?;
+        let reply_any = self.inner.blocking_ask_priority(
+            crate::erase_payload::<T, M>(msg),
+            std::any::type_name::<M>(),
+            timeout,
+        )?;
+        self.inner.downcast_reply(reply_any)
     }
 
     /// Sends an immediate termination signal to the actor.
@@ -1734,138 +2073,11 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T: Message<M>,
     {
-        let envelope = MailboxMessage::Envelope {
-            payload: crate::erase_payload::<T, M>(msg),
-            reply_channel: None,           // reply_channel is None for tell
-            actor_ref: self.inner.clone(), // Include the actor ref for context
-            ask_edge: Default::default(),
-        };
-
-        debug!("Sending blocking tell message (fire-and-forget)");
-
-        // Hot path (every context): room in the mailbox — a single lock-free
-        // `try_send` completes the call. In particular this skips
-        // `block_in_place` on multi-thread-runtime workers, which migrates
-        // the whole worker loop to another thread and back (microseconds of
-        // scheduler churn) even when the send itself is immediately ready.
-        let envelope = match self.inner.mailbox.regular().try_send(envelope) {
-            Ok(()) => {
-                debug!("Blocking tell message sent successfully");
-                return Ok(());
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::ActorStopped,
-                    Operation::BlockingTell,
-                );
-                warn!("Failed to send blocking tell message: mailbox channel closed");
-                return Err(Error::Send {
-                    identity: self.identity(),
-                    details: "Mailbox channel closed",
-                });
-            }
-            Err(mpsc::error::TrySendError::Full(env)) => {
-                // A timeout-less blocking self-send on a full mailbox is the
-                // same unrecoverable deadlock as the async `tell` case.
-                #[cfg(feature = "deadlock-detection")]
-                if timeout.is_none() {
-                    self.inner.panic_if_self_send_on_full("blocking_tell");
-                }
-                env
-            }
-        };
-
-        // Mailbox full: await admission.
-        let identity = self.identity();
-        match timeout {
-            Some(timeout) => {
-                let mailbox = self.inner.mailbox.regular();
-                block_on_with_deadline(timeout, |timer| async move {
-                    match timer.timeout(timeout, mailbox.send(envelope)).await {
-                        Ok(Ok(())) => {
-                            debug!("Blocking tell message sent successfully");
-                            Ok(())
-                        }
-                        Ok(Err(_)) => {
-                            crate::dead_letter::record::<M>(
-                                identity,
-                                crate::dead_letter::DeadLetterReason::ActorStopped,
-                                Operation::BlockingTell,
-                            );
-                            warn!("Failed to send blocking tell message: mailbox channel closed");
-                            Err(Error::Send {
-                                identity,
-                                details: "Mailbox channel closed",
-                            })
-                        }
-                        Err(_) => {
-                            crate::dead_letter::record::<M>(
-                                identity,
-                                crate::dead_letter::DeadLetterReason::Timeout,
-                                Operation::BlockingTell,
-                            );
-                            warn!(
-                                timeout_ms = timeout.as_millis(),
-                                "Blocking tell timed out awaiting mailbox admission"
-                            );
-                            Err(Error::Timeout {
-                                identity,
-                                timeout,
-                                operation: Operation::BlockingTell,
-                            })
-                        }
-                    }
-                })
-            }
-            None => {
-                if let Some(handle) = current_multi_thread_handle() {
-                    return block_on_current_runtime(handle, async {
-                        let mailbox = self.inner.mailbox.regular();
-                        mailbox.send(envelope).await.map_err(|_| {
-                            crate::dead_letter::record::<M>(
-                                identity,
-                                crate::dead_letter::DeadLetterReason::ActorStopped,
-                                Operation::BlockingTell,
-                            );
-                            warn!("Failed to send blocking tell message: mailbox channel closed");
-                            Error::Send {
-                                identity,
-                                details: "Mailbox channel closed",
-                            }
-                        })
-                    });
-                }
-
-                // `blocking_send` carries tokio's own guard: in any async
-                // context (a `current_thread` runtime worker, or a thread
-                // driving `block_on`) it panics with "Cannot block the current
-                // thread from within a runtime" instead of parking — and
-                // thereby starving — the runtime that must drive the target
-                // actor. Do NOT route around that panic with a dedicated
-                // thread: the park would turn the loud failure into a silent,
-                // kill-proof deadlock of every actor on the caller's runtime.
-                let mailbox = self.inner.mailbox.regular();
-                let result = mailbox.blocking_send(envelope).map_err(|_| {
-                    crate::dead_letter::record::<M>(
-                        identity,
-                        crate::dead_letter::DeadLetterReason::ActorStopped,
-                        Operation::BlockingTell,
-                    );
-                    Error::Send {
-                        identity,
-                        details: "Mailbox channel closed",
-                    }
-                });
-
-                match &result {
-                    Ok(_) => debug!("Blocking tell message sent successfully"),
-                    Err(e) => warn!(error = %e, "Failed to send blocking tell message"),
-                }
-
-                result
-            }
-        }
+        self.inner.blocking_tell(
+            crate::erase_payload::<T, M>(msg),
+            std::any::type_name::<M>(),
+            timeout,
+        )
     }
 
     /// Synchronous version of [`ActorRef::ask`] that blocks until the reply is received.
@@ -1953,100 +2165,12 @@ impl<T: Actor> ActorRef<T> {
         M: Send + 'static,
         T::Reply: Send + 'static,
     {
-        match timeout {
-            // Waits on this thread in every context that may block.
-            Some(t) => block_on_with_deadline(t, |timer| {
-                self.ask_timeout_inner(msg, t, Operation::BlockingAsk, timer)
-            }),
-            // In a multi-thread runtime, `block_in_place` makes the wait safe
-            // to call from async contexts; elsewhere tokio's blocking calls
-            // wait.
-            None => match current_multi_thread_handle() {
-                Some(handle) => {
-                    block_on_current_runtime(handle, self.ask_inner(msg, Operation::BlockingAsk))
-                }
-                None => self.blocking_ask_no_timeout(msg),
-            },
-        }
-    }
-
-    /// Internal implementation of blocking_ask without timeout.
-    fn blocking_ask_no_timeout<M>(&self, msg: M) -> Result<T::Reply>
-    where
-        T: Message<M>,
-        M: Send + 'static,
-        T::Reply: Send + 'static,
-    {
-        debug!("Sending blocking ask message and waiting for reply");
-
-        // Deadlock detection: see `ActorRefInner::ask`.
-        #[cfg(feature = "deadlock-detection")]
-        let _guard = crate::register_ask_edge(self.identity(), Operation::BlockingAsk.as_str());
-        #[cfg(feature = "deadlock-detection")]
-        let ask_edge = _guard.as_ref().map(|g| g.token());
-        #[cfg(not(feature = "deadlock-detection"))]
-        let ask_edge = ();
-
-        // `blocking_send`/`blocking_recv` carry tokio's own guard: in any
-        // async context (a `current_thread` runtime worker, or a thread
-        // driving `block_on`) they panic with "Cannot block the current
-        // thread from within a runtime" instead of parking — and thereby
-        // starving — the runtime that must drive the target actor. Do NOT
-        // route around that panic with a dedicated thread: the park would
-        // turn the loud failure into a silent, kill-proof deadlock of every
-        // actor on the caller's runtime. The panic fires before the message
-        // is admitted, so it has no side effects.
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let envelope = MailboxMessage::Envelope {
-            payload: crate::erase_payload::<T, M>(msg),
-            reply_channel: Some(reply_tx),
-            actor_ref: self.inner.clone(), // Include the actor ref for context
-            ask_edge,
-        };
-
-        let mailbox = self.inner.mailbox.regular();
-        mailbox.blocking_send(envelope).map_err(|_| {
-            crate::dead_letter::record::<M>(
-                self.identity(),
-                crate::dead_letter::DeadLetterReason::ActorStopped,
-                Operation::BlockingAsk,
-            );
-
-            warn!("Failed to send blocking ask message: mailbox channel closed");
-
-            Error::Send {
-                identity: self.identity(),
-                details: "Mailbox channel closed",
-            }
-        })?;
-
-        match reply_rx.blocking_recv() {
-            Ok(reply_any) => {
-                // Successfully received reply from actor
-                match reply_any.downcast::<T::Reply>() {
-                    Ok(reply) => {
-                        debug!("Blocking ask reply received successfully");
-                        Ok(*reply)
-                    }
-                    Err(_) => Err(self
-                        .inner
-                        .reply_downcast_failed(std::any::type_name::<T::Reply>())),
-                }
-            }
-            Err(_recv_err) => {
-                crate::dead_letter::record::<M>(
-                    self.identity(),
-                    crate::dead_letter::DeadLetterReason::ReplyDropped,
-                    Operation::BlockingAsk,
-                );
-
-                warn!("Blocking ask reply channel closed unexpectedly");
-                Err(Error::Receive {
-                    identity: self.identity(),
-                    details: "Reply channel closed unexpectedly",
-                })
-            }
-        }
+        let reply_any = self.inner.blocking_ask(
+            crate::erase_payload::<T, M>(msg),
+            std::any::type_name::<M>(),
+            timeout,
+        )?;
+        self.inner.downcast_reply(reply_any)
     }
 
     /// Sends a message to an actor expecting a JoinHandle reply and awaits its completion.
@@ -2683,7 +2807,13 @@ mod tests {
         // slot, so the second one times out waiting for that.
         for _ in 0..2 {
             let now = Timer::CallingThread(Some(Instant::now()));
-            let ask = actor_ref.ask_priority_inner((), Duration::ZERO, Operation::AskPriority, now);
+            let ask = actor_ref.inner.ask_priority(
+                crate::erase_payload::<NotSync, ()>(()),
+                "()",
+                Duration::ZERO,
+                Operation::AskPriority,
+                now,
+            );
             let result = crate::CURRENT_ACTOR.scope(caller, ask).now_or_never();
             assert!(
                 matches!(result, Some(Err(Error::Timeout { .. }))),
@@ -2764,12 +2894,15 @@ mod tests {
             asked: asked.clone(),
         };
         let now = Timer::CallingThread(Some(Instant::now()));
-        let ask = actor_ref.ask_timeout_inner(msg(), limit, Operation::Ask, now);
-        let ask_priority = actor_ref.ask_priority_inner(msg(), limit, Operation::AskPriority, now);
+        let erased = || crate::erase_payload::<NotSync, AskBackOnDrop>(msg());
+        let name = std::any::type_name::<AskBackOnDrop>();
+        let inner = &actor_ref.inner;
+        let ask = inner.ask_with_timeout(erased(), name, limit, Operation::Ask, now);
+        let ask_priority = inner.ask_priority(erased(), name, limit, Operation::AskPriority, now);
         // The last one does not end by itself; `now_or_never` drops it.
         for (ask, times_out) in [
-            (ask.boxed(), true),
-            (ask_priority.boxed(), true),
+            (ask.map(|r| r.map(drop)).boxed(), true),
+            (ask_priority.map(|r| r.map(drop)).boxed(), true),
             (actor_ref.ask(msg()).boxed(), false),
         ] {
             let result = crate::CURRENT_ACTOR.scope(caller, ask).now_or_never();

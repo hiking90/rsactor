@@ -163,8 +163,11 @@ impl Shared {
         actor.kill();
         stopped.await.expect("the actor task must not panic");
         for done in senders {
-            if tokio::time::timeout(LIMIT, done).await.is_err() {
-                self.hung.store(true, Ordering::Relaxed);
+            match tokio::time::timeout(LIMIT, done).await {
+                Ok(Ok(())) => {}
+                // The sender dropped `done_tx` without sending: it panicked.
+                Ok(Err(_)) => panic!("{:?}: a sender ended without reporting", self.path),
+                Err(_) => self.hung.store(true, Ordering::Relaxed),
             }
         }
     }
